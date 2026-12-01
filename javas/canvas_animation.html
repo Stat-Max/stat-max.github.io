@@ -1,0 +1,66 @@
+<style>
+  #myCanvas {
+    display: block;
+    border: 2px solid #00ffd5;
+  }
+
+  .canvas-size {
+    margin: 8px 0 0;
+  }
+</style>
+
+<canvas id="myCanvas" width="600" height="400"></canvas>
+<p class="canvas-size">Canvas size: 600 × 400 px</p>
+<button id="startButton" type="button">동작</button>
+
+<script>
+const canvas = document.getElementById("myCanvas");
+const ctx = canvas.getContext("2d");
+const radius = 30;
+let x = radius;
+let angle = 0;
+let direction = 1;
+let animationId = null;
+const startButton = document.getElementById("startButton");
+
+function animate() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.save();
+    ctx.translate(x, canvas.height - radius);
+    ctx.rotate(angle);
+    ctx.fillStyle = "deepskyblue";
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(radius, 0);
+    ctx.strokeStyle = "white";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.restore();
+
+    x += 2 * direction;
+    angle += 0.04 * direction;
+
+    if (x + radius >= canvas.width || x - radius <= 0) {
+        direction *= -1;
+        x = Math.min(canvas.width - radius, Math.max(radius, x));
+    }
+
+    animationId = requestAnimationFrame(animate);
+}
+
+startButton.addEventListener("click", function () {
+    if (animationId !== null) {
+        cancelAnimationFrame(animationId);
+        animationId = null;
+        startButton.textContent = "동작";
+    } else {
+        startButton.textContent = "정지";
+        animate();
+    }
+});
+
+</script>

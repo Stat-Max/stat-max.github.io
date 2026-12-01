@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D 미로 찾기 · 3층 탈출 게임</title>
+  <style>
+*{box-sizing:border-box}
+:root{--cyan:#76e8ff;--blue:#163b5c;--ink:#061423;--gold:#ffd86a;--muted:#b9d5e6}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#071a2e;color:#edfaff;font-family:system-ui,"Malgun Gothic",sans-serif}
+#game{display:block;width:100%;height:100%}
+#hud{position:fixed;inset:0;pointer-events:none;z-index:2}
+.panel{background:linear-gradient(135deg,rgba(5,24,45,.88),rgba(8,43,67,.66));border:1px solid rgba(118,232,255,.42);box-shadow:0 10px 35px rgba(0,12,28,.38),inset 0 1px rgba(255,255,255,.08);backdrop-filter:blur(10px);border-radius:14px}
+#top{position:absolute;top:18px;left:20px;padding:13px 17px;min-width:250px;border-left:3px solid var(--cyan)}
+#title{font-weight:950;font-size:18px;letter-spacing:.13em;color:#d7f8ff;text-shadow:0 0 18px #49dfff88}
+#title:before{content:'✦ ';color:var(--cyan)}
+#floorLabel{display:inline-block;margin-left:7px;padding:3px 8px;border-radius:6px;background:#4bdcff22;border:1px solid #76e8ff88;color:var(--cyan);font-size:12px;letter-spacing:.08em;vertical-align:2px}
+#status{font-size:12px;color:var(--muted);margin-top:9px;letter-spacing:.02em}
+#status:before{content:'STATUS  ';color:#76e8ff99;font-size:10px;font-weight:800;letter-spacing:.12em}
+#objective{position:absolute;top:18px;right:20px;padding:14px 17px;min-width:225px;text-align:right;border-right:3px solid var(--gold)}
+#objective .label{font-size:10px;font-weight:900;letter-spacing:.18em;color:#ffe9a4;margin-bottom:6px}
+#scorePanel{position:absolute;top:108px;left:20px;padding:10px 14px;min-width:190px;display:flex;gap:14px;align-items:center}
+#scorePanel .metric{display:flex;flex-direction:column;gap:2px}
+#scorePanel .metric span{font-size:9px;letter-spacing:.14em;color:#76e8ff99;font-weight:900}
+#scorePanel strong{font-size:17px;color:#fff2b7}
+#minimap{display:none;position:absolute;right:20px;bottom:18px;width:180px;height:180px;border-radius:14px;border:1px solid #76e8ff99;background:#061423ee;box-shadow:0 10px 35px #0008}
+#mapHint{display:none;position:absolute;right:29px;bottom:183px;color:#d8f8ff;font-size:10px;letter-spacing:.08em;text-shadow:0 2px 7px #000;font-weight:800}
+#objective strong{color:#fff2b7;font-size:14px;text-shadow:0 0 15px #ffd86a66}
+#help{position:absolute;left:20px;bottom:18px;padding:11px 15px;font-size:11px;line-height:1.8;color:#c7deeb;letter-spacing:.01em}
+#help b{color:var(--cyan);font-size:10px;letter-spacing:.12em;margin-right:5px}
+#crosshair{position:absolute;left:50%;top:50%;width:16px;height:16px;transform:translate(-50%,-50%);border:1px solid #d9f8ff;border-radius:50%;opacity:.82;box-shadow:0 0 10px #8deeff66}
+#crosshair:after{content:'';position:absolute;left:50%;top:50%;width:3px;height:3px;transform:translate(-50%,-50%);border-radius:50%;background:#fff}
+#toast{position:absolute;left:50%;top:14%;transform:translateX(-50%);padding:11px 20px;border-radius:999px;background:rgba(5,34,55,.9);border:1px solid #76e8ff99;color:#fff;font-size:13px;font-weight:800;box-shadow:0 8px 30px #00111dcc;opacity:0;transition:opacity .2s}
+#overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 35%,rgba(15,78,112,.4),rgba(2,10,24,.96) 72%),linear-gradient(135deg,#06172b,#0a3047);z-index:10}
+#dialog{position:relative;width:min(550px,92vw);padding:36px 34px;text-align:center;border:1px solid #76e8ff99;border-radius:22px;background:linear-gradient(145deg,rgba(10,45,70,.96),rgba(4,18,35,.96));box-shadow:0 25px 100px #000b,inset 0 1px #dffaff33;overflow:hidden}
+#dialog:before{content:'';position:absolute;inset:0;background:linear-gradient(120deg,transparent 25%,#8deeff0b 50%,transparent 75%);pointer-events:none}
+#dialog h1{position:relative;font-size:32px;letter-spacing:.06em;margin:0 0 12px;color:#c9f7ff;text-shadow:0 0 22px #43dfff88}
+#dialog p{position:relative;color:#c5dbea;line-height:1.75;margin:10px 0}
+#start{position:relative;margin-top:12px;border:1px solid #d7fbff;border-radius:10px;padding:13px 30px;background:linear-gradient(135deg,#4ee0fa,#1ca6d4);color:#032033;font-size:15px;font-weight:950;cursor:pointer;box-shadow:0 0 25px #36dfff55;transition:.2s}
+#start:hover{transform:translateY(-2px);background:linear-gradient(135deg,#a9f5ff,#38c8ed);box-shadow:0 0 35px #36dfff99}
+.small{font-size:12px;color:#92b6ca}
+#errBox{display:none;position:fixed;left:16px;right:16px;bottom:16px;z-index:20;padding:14px;border-radius:10px;background:#3a0b14;border:1px solid #ff6b81;color:#ffd6dd;font-size:13px;white-space:pre-wrap}
+@media(max-width:650px){#top{top:10px;left:10px;min-width:0;padding:10px 12px}#title{font-size:14px}#scorePanel{top:78px;left:10px;padding:8px 10px;min-width:165px}#objective{top:auto;bottom:145px;right:10px;min-width:165px;padding:11px 12px}#help{left:10px;bottom:10px;max-width:210px;padding:9px 11px;font-size:10px}#minimap{right:10px;bottom:10px;width:130px;height:130px}#mapHint{right:18px;bottom:142px}}
+  </style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">
+ <div id="top" class="panel"><div id="title">3D MAZE · <span id="floorLabel">1F</span></div><div id="status">열쇠: 미획득　|　문: 잠김</div></div>
+ <div id="objective" class="panel"><div class="label">CURRENT OBJECTIVE</div><strong id="goalText">A 계단을 찾으세요</strong></div>
+ <div id="scorePanel" class="panel"><div class="metric"><span>SCORE</span><strong id="scoreValue">1000</strong></div><div class="metric"><span>TIME</span><strong id="timeValue">00:00</strong></div><div class="metric"><span>COINS</span><strong id="coinValue">0</strong></div></div>
+ <div id="help" class="panel"><b>MOVE</b> W A S D　<b>LOOK</b> 마우스<br><b>RUN</b> Shift　<b>JUMP</b> Space　<b>PAUSE</b> ESC</div>
+ <div id="crosshair"></div><div id="toast"></div><div id="mapHint">탐색한 구역</div><canvas id="minimap" width="180" height="180"></canvas>
+</div>
+<div id="overlay"><div id="dialog">
+ <h1>3층 입체 미로</h1>
+ <p>1층 시작 지점에서 출발해 A 계단으로 이동하세요.<br>2층에서 랜덤 위치의 열쇠를 찾아 잠긴 문을 연 뒤,<br>3층의 숨겨진 출구에 도착하면 탈출에 성공합니다.</p>
+ <p class="small">WASD 이동 · 마우스 둘러보기 · Shift 달리기</p>
+ <button id="start">게임 시작</button>
+</div></div>
+<div id="errBox"></div>
+
+<script type="module">
+const errBox = document.querySelector('#errBox');
+function showErr(err) {
+  errBox.style.display = 'block';
+  errBox.textContent = '실행 오류:\n' + (err?.stack || err?.message || String(err));
+}
+window.addEventListener('error', e => showErr(e.error || e.message));
+window.addEventListener('unhandledrejection', e => showErr(e.reason));
+
+try {
+  const THREE = await import('https://esm.sh/three@0.160.0');
+
+const MAPS = [
+    "#########################\n#.....#.................#\n###.#.#.###########.#.#.#\n#...#.....#.......#.#...#\n#.#########.#####.#.#.###\n#.......#...#.......#...#\n#.#.###.#.#.#.#####.###.#\n#.......................#\n#.#.#.#####.###.#.#####.#\n#...#.....#.#.#.......#.#\n#.#####.#.#.#.#.#.###.#.#\n#.....#...#...#.#.....#.#\n###.#.#.###.#.#.###.#.#.#\n#...#...#.....#.......#.#\n#.#.#.###.###.#.#.#.#.#.#\n#...#...#...............#\n#.#.#.#.###.###.#.#######\n#.........#.....#.#.#...#\n###.#.#.#.#.#####.#.#.#.#\n#.......................#\n#.#.#.#.###.#.###.#.###.#\n#...#.#.........#.....#.#\n#.#.#.###.#.#.#.###.#.#.#\n#...#.....#.........#...#\n#########################",
+    "#########################\n#.#...............#.....#\n#.#.#############.#####.#\n#...#...........#...#...#\n#####.#.###########.#.###\n#.#...#.#.........#.#...#\n#.#.###.#.#######.#.###.#\n#.#...#...#.......#.#...#\n#.###.#####.#####.#.#.###\n#...#...#.#...#...#.#...#\n#.#####.#.###.###.#.#.#.#\n#.....#.#...#...#.#.#.#.#\n###.###.###.###.###.#.#.#\n#...#...#...#.#.....#.#.#\n#.###.###.#.#.#######.#.#\n#...#...#.#.......#...#.#\n###.###.#.#######.#.###.#\n#.....#...#.....#.#...#.#\n#.###.#####.###.#.###.#.#\n#...#.#.....#...#.#...#.#\n###.#.#.###.#####.#.#.#.#\n#...#.#.#...#...#.#...#.#\n#.#####.#.###.#.#.#####.#\n#.......#.....#.........#\n#########################",
+    "#########################\n#.#.....................#\n#.#.#.#.###.#.#.#.###.#.#\n#.#...#.#.......#.......#\n#.#.#.#.#.###.#.#.#.#.#.#\n#...#...#...............#\n###.#####.#.###########.#\n#.......#...........#...#\n#.#.#.#.###.#.#####.#.#.#\n#...#.#.....#...#...#.#.#\n#.#.###.#.###.#.#####.#.#\n#.#...#...#...#...#.....#\n#.###.#.#.#.#.#.#.#.#.#.#\n#.......#.......#...#...#\n#.#.###.#.###.#.###.#.#.#\n#.....#.......#.#.#.....#\n#####.#.#.#####.#.#.#.#.#\n#.....#...#.....#...#...#\n#.#########.#.#.#######.#\n#.....................#.#\n#.#######.#.#.#####.#.#.#\n#.#.....#.........#...#.#\n#.###.#.#.#.#######.###.#\n#.......................#\n#########################"
+  ];
+
+  const N = 25, CELL = 2, FLOOR_H = 3.5, WALL_H = 3;
+
+  // BFS로 시작 지점에서 도달 가능한 모든 통로 칸 탐색 (특정 차단 칸 제외 가능)
+  function getReachableCells(mapStr, start, blockedCell = null) {
+    const rows = mapStr.split('\n');
+    const visited = Array.from({ length: N }, () => Array(N).fill(false));
+    const queue = [[start[0], start[1], 0]];
+    visited[start[0]][start[1]] = true;
+    const result = [];
+    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
+    while (queue.length > 0) {
+      const [r, c, dist] = queue.shift();
+      result.push({ r, c, dist });
+      for (const [dr, dc] of dirs) {
+        const nr = r + dr, nc = c + dc;
+        if (nr < 0 || nc < 0 || nr >= N || nc >= N) continue;
+        if (visited[nr][nc]) continue;
+        if (rows[nr][nc] === '#') continue;
+        if (blockedCell && nr === blockedCell[0] && nc === blockedCell[1]) continue;
+        visited[nr][nc] = true;
+        queue.push([nr, nc, dist + 1]);
+      }
+    }
+    return result;
+  }
+
+  function pickRandom(arr) {
+    return arr[Math.floor(Math.random() * arr.length)];
+  }
+
+  // 2층: 잠긴 문([16, 13])에 막힌 상태에서 시작 지점([1, 3])에서 도달 가능한 빈 칸 중 랜덤으로 열쇠 배치
+  const floor2Start = [1, 3];
+  const floor2Door = [15, 13];
+  const floor2Stairs = [20, 21];
+  const keyCandidates = getReachableCells(MAPS[1], floor2Start, floor2Door).filter(
+    p => p.dist >= 6 && !(p.r === floor2Stairs[0] && p.c === floor2Stairs[1])
+  );
+  const chosenKey = keyCandidates.length ? pickRandom(keyCandidates) : { r: 7, c: 15 };
+
+  // 3층: 시작 지점([23, 1])에서 도달 가능한 통로 중 충분히 먼(dist >= 22) 칸에서 랜덤 출구 배치 (막다른 골목 우선)
+  const floor3Start = [23, 1];
+  const floor3Rows = MAPS[2].split('\n');
+  const floor3Reachable = getReachableCells(MAPS[2], floor3Start).filter(p => p.dist >= 22);
+  const deadEnds = floor3Reachable.filter(p => {
+    let openCount = 0;
+    for (const [dr, dc] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const nr = p.r + dr, nc = p.c + dc;
+      if (nr >= 0 && nc >= 0 && nr < N && nc < N && floor3Rows[nr][nc] !== '#') openCount++;
+    }
+    return openCount === 1;
+  });
+  const exitPool = deadEnds.length ? deadEnds : floor3Reachable;
+  const chosenExit = exitPool.length ? pickRandom(exitPool) : { r: 1, c: 23 };
+
+  function chooseCoinCells(mapIndex, start, blocked, excluded = []) {
+    return getReachableCells(MAPS[mapIndex], start, blocked)
+      .filter(p => p.dist >= 8 && !excluded.some(x => x[0] === p.r && x[1] === p.c))
+      .sort((a,b) => (a.r*31+a.c*17) - (b.r*31+b.c*17))
+      .filter((p,i) => i % 10 === 0).slice(0, 7);
+  }
+
+  const coinCellsByFloor = [
+    chooseCoinCells(0, [23, 1], null, [[2, 21]]),
+    chooseCoinCells(1, floor2Start, floor2Door, [[20, 21], [chosenKey.r, chosenKey.c]]),
+    chooseCoinCells(2, floor3Start, null, [[chosenExit.r, chosenExit.c]])
+  ];
+
+  const cfg = [
+    { start: [23, 1], stairs: [2, 21], stairsName: 'A' },
+    { start: floor2Start, key: [chosenKey.r, chosenKey.c], door: floor2Door, stairs: floor2Stairs, stairsName: 'B' },
+    { start: floor3Start, exit: [chosenExit.r, chosenExit.c] }
+  ];
+
+  const scene = new THREE.Scene();
+  function createSkyTexture() {
+    const cv = document.createElement('canvas');
+    cv.width = 1024; cv.height = 512;
+    const ctx = cv.getContext('2d');
+    const g = ctx.createLinearGradient(0, 0, 0, 512);
+    g.addColorStop(0, '#07152f'); g.addColorStop(.42, '#164f78'); g.addColorStop(.72, '#6db6c9'); g.addColorStop(1, '#f3b477');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, cv.width, cv.height);
+    const glow = ctx.createRadialGradient(780, 340, 8, 780, 340, 150);
+    glow.addColorStop(0, 'rgba(255,244,190,.95)'); glow.addColorStop(.25, 'rgba(255,200,119,.4)'); glow.addColorStop(1, 'rgba(255,175,110,0)');
+    ctx.fillStyle = glow; ctx.fillRect(620, 180, 320, 320);
+    const rnd = (seed) => { const x = Math.sin(seed * 12.9898) * 43758.5453; return x - Math.floor(x); };
+    for (let i = 0; i < 150; i++) { const x = rnd(i+1)*1024, y = rnd(i+7)*235, r = rnd(i+17)*1.5+.35; ctx.fillStyle = `rgba(220,248,255,${.25+rnd(i+21)*.7})`; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill(); }
+    for (let i = 0; i < 9; i++) { const x = rnd(i+40)*1100-50, y = 285+rnd(i+80)*100, w = 90+rnd(i+120)*170; ctx.fillStyle = 'rgba(255,210,178,.10)'; ctx.beginPath(); ctx.ellipse(x,y,w,18+rnd(i+160)*14,0,0,Math.PI*2); ctx.fill(); }
+    return new THREE.CanvasTexture(cv);
+  }
+  scene.background = createSkyTexture();
+  scene.fog = new THREE.Fog(0x4c8da8, 18, 70);
+
+  const camera = new THREE.PerspectiveCamera(76, innerWidth / innerHeight, 0.08, 180);
+  camera.rotation.order = 'YXZ';
+
+  const canvas = document.querySelector('#game');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.25;
+
+  scene.add(new THREE.HemisphereLight(0xa8dfff, 0x172337, 1.7));
+  const sun = new THREE.DirectionalLight(0xc9eaff, 1.8);
+  sun.position.set(-18, 35, 15);
+  scene.add(sun);
+
+  function makeBrickTexture() {
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 256;
+    const ctx = cv.getContext('2d'); ctx.fillStyle = '#6b7180'; ctx.fillRect(0, 0, 256, 256);
+    const colors = ['#8d7180','#7d6878','#a07c83','#6f6678','#927579'];
+    for (let y = -8, row = 0; y < 270; y += 34, row++) {
+      const offset = row % 2 ? -28 : -2;
+      for (let x = offset; x < 270; x += 58) {
+        ctx.fillStyle = colors[(row * 7 + Math.floor(x / 58) * 3) % colors.length];
+        ctx.fillRect(x + 2, y + 2, 54, 29);
+        ctx.fillStyle = 'rgba(255,220,220,.08)'; ctx.fillRect(x + 5, y + 5, 47, 3);
+        ctx.fillStyle = 'rgba(20,15,30,.24)'; ctx.fillRect(x + 3, y + 26, 50, 3);
+      }
+    }
+    const tex = new THREE.CanvasTexture(cv); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(1.4, 1.4); return tex;
+  }
+  function makeFloorTexture() {
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 256;
+    const ctx = cv.getContext('2d'); ctx.fillStyle = '#26394a'; ctx.fillRect(0, 0, 256, 256);
+    for (let y = 0; y < 256; y += 32) for (let x = 0; x < 256; x += 32) {
+      ctx.fillStyle = ((x / 32 + y / 32) % 2) ? '#30485a' : '#273d50'; ctx.fillRect(x+1, y+1, 30, 30);
+      ctx.strokeStyle = 'rgba(150,210,222,.12)'; ctx.strokeRect(x+2, y+2, 28, 28);
+    }
+    const tex = new THREE.CanvasTexture(cv); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(3.5, 3.5); return tex;
+  }
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0xb18c9a, map: makeBrickTexture(), roughness: 0.88, metalness: 0.04 });
+  const floorMat = new THREE.MeshStandardMaterial({ color: 0x7894a5, map: makeFloorTexture(), roughness: 0.92, metalness: 0.08 });
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0x2c5874, roughness: 0.6, metalness: 0.25 });
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0x251b2a, roughness: 0.42, metalness: 0.5 });
+  const doorFrameMat = new THREE.MeshStandardMaterial({ color: 0x6d3a28, roughness: 0.58, metalness: 0.35 });
+  const lockMat = new THREE.MeshStandardMaterial({ color: 0xffc94a, emissive: 0x8f4b00, emissiveIntensity: 0.75, metalness: 0.85, roughness: 0.22 });
+  const lockGlowMat = new THREE.MeshStandardMaterial({ color: 0xffdf65, emissive: 0xff7a00, emissiveIntensity: 1.4, metalness: 0.4 });
+  const portalMat = new THREE.MeshStandardMaterial({ color: 0x31e8ff, emissive: 0x008ca8, emissiveIntensity: 1.6, metalness: 0.35, roughness: 0.25 });
+  const exitPortalMat = new THREE.MeshStandardMaterial({ color: 0xff4de1, emissive: 0xb0008a, emissiveIntensity: 1.9, metalness: 0.25, roughness: 0.2 });
+  const startMat = new THREE.MeshStandardMaterial({ color: 0x72ffb2, emissive: 0x00a65d, emissiveIntensity: 1.5, metalness: 0.25 });
+  const sconceMat = new THREE.MeshStandardMaterial({ color: 0xffb36b, emissive: 0xff5b1a, emissiveIntensity: 1.8, metalness: 0.35, roughness: 0.3 });
+  const visualAnimations = [];
+  const keyMat = new THREE.MeshStandardMaterial({ color: 0xffd52e, emissive: 0x8c5c00, emissiveIntensity: 0.8, metalness: 0.5 });
+  const doorMat = new THREE.MeshStandardMaterial({ color: 0xff9b25, emissive: 0x783400, emissiveIntensity: 0.5 });
+  const exitMat = new THREE.MeshStandardMaterial({ color: 0xff42d7, emissive: 0xb0008a, emissiveIntensity: 1.1 });
+  const cyanMat = new THREE.MeshStandardMaterial({ color: 0x26dfff, emissive: 0x007caa, emissiveIntensity: 0.7 });
+  const coinMat = new THREE.MeshStandardMaterial({ color: 0xffe05b, emissive: 0xb86b00, emissiveIntensity: 1.2, metalness: 0.75, roughness: 0.25 });
+
+  function world(r, c) {
+    return { x: (c - 12) * CELL, z: (r - 12) * CELL };
+  }
+
+  function addBox(parent, x, y, z, sx, sy, sz, mat) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+    m.position.set(x, y, z);
+    parent.add(m);
+    return m;
+  }
+
+  function makeArtTexture(title, palette, seed) {
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 180;
+    const ctx = cv.getContext('2d');
+    const g = ctx.createLinearGradient(0, 0, 256, 180); g.addColorStop(0, palette[0]); g.addColorStop(1, palette[1]);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 256, 180);
+    for (let i = 0; i < 16; i++) { const x = (Math.sin(seed+i*2.2)*.5+.5)*256, y=(Math.cos(seed+i*1.7)*.5+.5)*180; ctx.fillStyle = i%2 ? 'rgba(255,235,190,.22)' : 'rgba(15,25,70,.25)'; ctx.beginPath(); ctx.arc(x,y,10+(i%5)*7,0,Math.PI*2); ctx.fill(); }
+    ctx.strokeStyle='rgba(255,240,205,.6)'; ctx.lineWidth=4; ctx.beginPath(); ctx.moveTo(18,145); ctx.quadraticCurveTo(75,75,128,132); ctx.quadraticCurveTo(190,48,240,110); ctx.stroke();
+    ctx.fillStyle='rgba(255,245,213,.9)'; ctx.font='bold 18px sans-serif'; ctx.fillText(title, 14, 28);
+    return new THREE.CanvasTexture(cv);
+  }
+  function addWallArt(group, floor, rows) {
+    const palettes = [['#243b72','#d45e71'],['#113f48','#e3a94d'],['#4c255e','#53b7c7']];
+    let made = 0; const placed = [];
+    for (let r = 2; r < N-2 && made < 5; r++) for (let c = 2; c < N-2 && made < 5; c++) {
+      if (rows[r][c] !== '#') continue;
+      const sides = [[-1,0,'north'],[1,0,'south'],[0,-1,'west'],[0,1,'east']];
+      const side = sides.find(([dr,dc]) => rows[r+dr][c+dc] === '.'); if (!side) continue;
+      if (placed.some(([pr,pc]) => Math.abs(pr-r) + Math.abs(pc-c) < 6)) continue;
+      const [dr,dc,name] = side; const p = world(r,c); const y = floor*FLOOR_H + 1.62;
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.45,.98,.10), frameMat); frame.position.set(p.x, y, p.z);
+      const art = new THREE.Mesh(new THREE.PlaneGeometry(1.18,.72), new THREE.MeshStandardMaterial({map:makeArtTexture(['RIFT','ECHO','DAWN'][floor], palettes[(floor+made)%palettes.length], floor*9+made), roughness:.68, side:THREE.DoubleSide}));
+      art.position.set(p.x, y, p.z);
+      if (name === 'north') { frame.position.z -= 1.01; art.position.z -= 1.07; }
+      if (name === 'south') { frame.position.z += 1.01; art.position.z += 1.07; art.rotation.y = Math.PI; frame.rotation.y = Math.PI; }
+      if (name === 'west') { frame.rotation.y = Math.PI/2; art.rotation.y = Math.PI/2; frame.position.x -= 1.01; art.position.x -= 1.07; }
+      if (name === 'east') { frame.rotation.y = Math.PI/2; art.rotation.y = -Math.PI/2; frame.position.x += 1.01; art.position.x += 1.07; }
+      group.add(frame, art); placed.push([r,c]); made++;
+    }
+  }
+
+  function createDetailedKey() {
+    const obj = new THREE.Group();
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(.42, .105, 16, 32), keyMat); ring.rotation.x = Math.PI / 2; ring.position.y = .34; obj.add(ring);
+    const inner = new THREE.Mesh(new THREE.TorusGeometry(.22, .035, 10, 24), lockGlowMat); inner.rotation.x = Math.PI / 2; inner.position.y = .34; obj.add(inner);
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(.075, .075, .88, 12), keyMat); shaft.position.y = -.28; obj.add(shaft);
+    const collar = new THREE.Mesh(new THREE.CylinderGeometry(.16, .16, .11, 16), lockMat); collar.position.y = .02; obj.add(collar);
+    for (const [x, y, z, h] of [[.12,-.62,0,.24],[.25,-.52,0,.16],[-.07,-.66,0,.18]]) {
+      const tooth = new THREE.Mesh(new THREE.BoxGeometry(.14,h,.13), keyMat); tooth.position.set(x,y,z); obj.add(tooth);
+    }
+    return obj;
+  }
+  function createDetailedDoor() {
+    const g = new THREE.Group();
+    const slab = addBox(g, 0, 1.52, 0, 1.46, 2.82, .18, doorMat);
+    addBox(g, -.82, 1.52, 0, .18, 3.12, .28, doorFrameMat);
+    addBox(g, .82, 1.52, 0, .18, 3.12, .28, doorFrameMat);
+    addBox(g, 0, 3.02, 0, 1.82, .18, .28, doorFrameMat);
+    for (const yy of [.72, 2.3]) addBox(g, 0, yy, -.115, 1.12, .08, .055, doorFrameMat);
+    for (const xx of [-.55, .55]) addBox(g, xx, 1.52, -.115, .08, 2.15, .055, doorFrameMat);
+    const lock = new THREE.Group(); lock.position.set(.38, 1.58, -.18);
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(.23,.42,.055), lockMat); lock.add(plate);
+    const cylinder = new THREE.Mesh(new THREE.CylinderGeometry(.105,.105,.08,18), lockGlowMat); cylinder.rotation.x = Math.PI/2; cylinder.position.y = .04; lock.add(cylinder);
+    const keyhole = new THREE.Mesh(new THREE.BoxGeometry(.045,.14,.06), lockGlowMat); keyhole.position.y = -.12; lock.add(keyhole);
+    g.add(lock);
+    const handle = new THREE.Mesh(new THREE.TorusGeometry(.13,.035,10,20,Math.PI), lockMat); handle.rotation.z = Math.PI/2; handle.position.set(.12,1.42,-.23); g.add(handle);
+    for (const yy of [.55, 2.45]) { const hinge = new THREE.Mesh(new THREE.CylinderGeometry(.08,.08,.28,12), lockMat); hinge.position.set(-.76,yy,.12); g.add(hinge); }
+    // 문 반대편에도 동일한 패널과 잠금장치를 배치해 양방향에서 보이게 한다.
+    for (const yy of [.72, 2.3]) addBox(g, 0, yy, .115, 1.12, .08, .055, doorFrameMat);
+    for (const xx of [-.55, .55]) addBox(g, xx, 1.52, .115, .08, 2.15, .055, doorFrameMat);
+    const backLock = new THREE.Group(); backLock.position.set(.38, 1.58, .18);
+    const backPlate = new THREE.Mesh(new THREE.BoxGeometry(.23,.42,.055), lockMat); backLock.add(backPlate);
+    const backCylinder = new THREE.Mesh(new THREE.CylinderGeometry(.105,.105,.08,18), lockGlowMat); backCylinder.rotation.x = Math.PI/2; backCylinder.position.y = .04; backLock.add(backCylinder);
+    const backKeyhole = new THREE.Mesh(new THREE.BoxGeometry(.045,.14,.06), lockGlowMat); backKeyhole.position.y = -.12; backLock.add(backKeyhole);
+    g.add(backLock);
+    const backHandle = new THREE.Mesh(new THREE.TorusGeometry(.13,.035,10,20,Math.PI), lockMat); backHandle.rotation.z = -Math.PI/2; backHandle.position.set(.12,1.42,.23); g.add(backHandle);
+    for (const yy of [.55, 2.45]) { const hinge = new THREE.Mesh(new THREE.CylinderGeometry(.08,.08,.28,12), lockMat); hinge.position.set(-.76,yy,-.12); g.add(hinge); }
+    // 동·서 측면에도 독립된 문 패널과 잠금장치를 추가해 4방향 게이트로 구성한다.
+    for (const side of [-1, 1]) {
+      const x = side * .76, faceX = side * .87;
+      addBox(g, x, 1.52, 0, .18, 2.82, 1.42, doorMat);
+      addBox(g, faceX, .72, 0, .06, .08, 1.12, doorFrameMat);
+      addBox(g, faceX, 2.30, 0, .06, .08, 1.12, doorFrameMat);
+      addBox(g, faceX, 1.52, -.55, .06, 2.15, .08, doorFrameMat);
+      addBox(g, faceX, 1.52, .55, .06, 2.15, .08, doorFrameMat);
+      const sideLock = new THREE.Group(); sideLock.position.set(faceX + side*.035, 1.58, .30);
+      const sidePlate = new THREE.Mesh(new THREE.BoxGeometry(.055,.42,.23), lockMat); sideLock.add(sidePlate);
+      const sideCylinder = new THREE.Mesh(new THREE.CylinderGeometry(.105,.105,.08,18), lockGlowMat); sideCylinder.rotation.z = Math.PI/2; sideCylinder.position.y = .04; sideLock.add(sideCylinder);
+      const sideKeyhole = new THREE.Mesh(new THREE.BoxGeometry(.06,.14,.045), lockGlowMat); sideKeyhole.position.y = -.12; sideLock.add(sideKeyhole);
+      g.add(sideLock);
+      const sideHandle = new THREE.Mesh(new THREE.TorusGeometry(.13,.035,10,20,Math.PI), lockMat); sideHandle.rotation.y = side * Math.PI/2; sideHandle.position.set(faceX + side*.06, 1.42, -.08); g.add(sideHandle);
+      for (const yy of [.55, 2.45]) { const sideHinge = new THREE.Mesh(new THREE.CylinderGeometry(.08,.08,.28,12), lockMat); sideHinge.rotation.z = Math.PI/2; sideHinge.position.set(faceX,yy,-.48); g.add(sideHinge); }
+    }
+    return g;
+  }
+
+  function addWallSconces(group, floor, rows) {
+    const placed = []; let made = 0;
+    for (let r = 2; r < N - 2 && made < 4; r++) for (let c = 2; c < N - 2 && made < 4; c++) {
+      if (rows[r][c] !== '#') continue;
+      const sides = [[-1,0,'north'],[1,0,'south'],[0,-1,'west'],[0,1,'east']];
+      const side = sides.find(([dr,dc]) => rows[r+dr][c+dc] === '.'); if (!side) continue;
+      if (placed.some(([pr,pc]) => Math.abs(pr-r)+Math.abs(pc-c)<5)) continue;
+      const [dr,dc,name] = side, p = world(r,c), y = floor*FLOOR_H + 1.85;
+      const plate = new THREE.Mesh(new THREE.BoxGeometry(.28,.52,.06), frameMat);
+      const lamp = new THREE.Mesh(new THREE.SphereGeometry(.13,12,8), sconceMat);
+      plate.position.set(p.x,y,p.z); lamp.position.set(p.x,y,p.z);
+      if (name==='north') { plate.position.z-=1.02; lamp.position.z-=1.08; }
+      if (name==='south') { plate.position.z+=1.02; lamp.position.z+=1.08; }
+      if (name==='west') { plate.rotation.y=Math.PI/2; lamp.position.x-=1.08; plate.position.x-=1.02; }
+      if (name==='east') { plate.rotation.y=Math.PI/2; lamp.position.x+=1.08; plate.position.x+=1.02; }
+      const light = new THREE.PointLight(0xff884d, .42, 7); light.position.copy(lamp.position); group.add(plate,lamp,light);
+      placed.push([r,c]); made++;
+    }
+  }
+
+  function createStartMarker() {
+    const g = new THREE.Group();
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(.62,.72,.12,32), startMat); base.position.y=.08; g.add(base);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(.58,.055,12,36), startMat); ring.rotation.x=Math.PI/2; ring.position.y=.16; g.add(ring);
+    const beacon = new THREE.Mesh(new THREE.CylinderGeometry(.035,.09,1.9,10), startMat); beacon.position.y=1.08; g.add(beacon);
+    const halo = new THREE.Mesh(new THREE.TorusGeometry(.22,.035,10,24), startMat); halo.rotation.x=Math.PI/2; halo.position.y=1.72; g.add(halo);
+    visualAnimations.push({ group:g, type:'start' }); return g;
+  }
+  function createTeleportPad() {
+    const g = new THREE.Group();
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(.74,.82,.12,32), portalMat); base.position.y=.08; g.add(base);
+    const r1 = new THREE.Mesh(new THREE.TorusGeometry(.58,.07,12,36), portalMat); r1.rotation.x=Math.PI/2; r1.position.y=.17; g.add(r1);
+    const r2 = new THREE.Mesh(new THREE.TorusGeometry(.38,.035,10,28), lockGlowMat); r2.rotation.x=Math.PI/2; r2.position.y=.19; g.add(r2);
+    const beam = new THREE.Mesh(new THREE.CylinderGeometry(.055,.18,2.3,12), portalMat); beam.position.y=1.18; beam.material=portalMat; g.add(beam);
+    visualAnimations.push({ group:g, type:'teleport' }); return g;
+  }
+  function createExitPortal() {
+    const g = new THREE.Group();
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(.82,.92,.14,32), exitPortalMat); base.position.y=.08; g.add(base);
+    const outer = new THREE.Mesh(new THREE.TorusGeometry(.82,.13,18,42), exitPortalMat); outer.position.y=1.26; g.add(outer);
+    const inner = new THREE.Mesh(new THREE.TorusGeometry(.59,.045,12,36), portalMat); inner.position.y=1.26; g.add(inner);
+    const core = new THREE.Mesh(new THREE.CircleGeometry(.57,32), new THREE.MeshBasicMaterial({color:0x6d0b9d, transparent:true, opacity:.42, side:THREE.DoubleSide})); core.position.set(0,1.26,.02); g.add(core);
+    for (const x of [-.68,.68]) { const p = new THREE.Mesh(new THREE.CylinderGeometry(.09,.13,2.25,12), exitPortalMat); p.position.set(x,1.2,0); g.add(p); }
+    visualAnimations.push({ group:g, type:'exit' }); return g;
+  }
+
+  function labelSprite(txt, color = '#fff') {
+    const cv = document.createElement('canvas');
+    cv.width = 256;
+    cv.height = 128;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = 'rgba(3,18,35,.85)';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.roundRect(8, 8, 240, 112, 18);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.font = 'bold 68px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(txt, 128, 66);
+    const tex = new THREE.CanvasTexture(cv);
+    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+    const s = new THREE.Sprite(mat);
+    s.scale.set(2.3, 1.15, 1);
+    return s;
+  }
+
+  let keyObject = null, doorObject = null, coinObjects = [];
+  const floors = [];
+
+  for (let f = 0; f < 3; f++) {
+    const y = f * FLOOR_H;
+    const rows = MAPS[f].split('\n');
+    const group = new THREE.Group();
+    group.visible = (f === 0);
+    scene.add(group);
+    floors.push(group);
+
+    addBox(group, 0, y - 0.16, 0, N * CELL, 0.32, N * CELL, floorMat);
+
+    for (let i = 0; i <= N; i++) {
+      const p = -N * CELL / 2 + i * CELL;
+      addBox(group, p, y + 0.006, 0, 0.025, 0.012, N * CELL, trimMat);
+      addBox(group, 0, y + 0.006, p, N * CELL, 0.012, 0.025, trimMat);
+    }
+
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        if (rows[r][c] === '#') {
+          const p = world(r, c);
+          addBox(group, p.x, y + WALL_H / 2, p.z, CELL, WALL_H, CELL, wallMat);
+        }
+      }
+    }
+    addWallArt(group, f, rows);
+    addWallSconces(group, f, rows);
+    {
+      for (const cell of coinCellsByFloor[f]) {
+        const pcoin = world(cell.r, cell.c); const coin = new THREE.Group();
+        coin.position.set(pcoin.x, y + 0.62, pcoin.z);
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(.28, .095, 12, 24), coinMat); ring.rotation.x = Math.PI / 2; coin.add(ring);
+        const core = new THREE.Mesh(new THREE.CylinderGeometry(.19, .19, .07, 20), coinMat); core.rotation.x = Math.PI / 2; coin.add(core);
+        group.add(coin); coinObjects.push({ object: coin, cell, floor: f, baseY: y + 0.62, collected: false });
+      }
+    }
+
+    const cfgf = cfg[f];
+    if (cfgf.start) {
+      const p = world(...cfgf.start); const startMarker = createStartMarker();
+      startMarker.position.set(p.x, y, p.z); group.add(startMarker);
+      const startLabel = labelSprite('START', '#72ffb2'); startLabel.position.set(p.x, y + 2.35, p.z); startLabel.scale.set(1.8,.72,1); group.add(startLabel);
+    }
+    if (cfgf.stairs) {
+      const p = world(...cfgf.stairs); const teleport = createTeleportPad();
+      teleport.position.set(p.x, y, p.z); group.add(teleport);
+      if (f === 0) {
+        const stairLabel = labelSprite('A', '#5cecff'); stairLabel.position.set(p.x, y + 2.45, p.z); stairLabel.scale.set(1.45,.72,1); group.add(stairLabel);
+      }
+    }
+    if (cfgf.key) {
+      const p = world(...cfgf.key);
+      const obj = createDetailedKey();
+      obj.position.set(p.x, y + 0.92, p.z);
+      group.add(obj);
+      keyObject = obj;
+    }
+    if (cfgf.door) {
+      const p = world(...cfgf.door);
+      doorObject = createDetailedDoor();
+      doorObject.position.set(p.x, y, p.z);
+      group.add(doorObject);
+    }
+    if (cfgf.exit) {
+      const p = world(...cfgf.exit); const exit = createExitPortal();
+      exit.position.set(p.x, y, p.z); group.add(exit);
+    }
+  }
+
+  function cellAt(x, z) {
+    return { c: Math.round(x / CELL + 12), r: Math.round(z / CELL + 12) };
+  }
+
+  function blocked(x, z, f) {
+    const { r, c } = cellAt(x, z);
+    if (r < 0 || c < 0 || r >= N || c >= N) return true;
+    if (MAPS[f].split('\n')[r][c] === '#') return true;
+    if (f === 1 && !doorOpen) {
+      const d = cfg[1].door;
+      if (r === d[0] && c === d[1]) return true;
+    }
+    return false;
+  }
+
+  const startPos = world(...cfg[0].start);
+  const player = { floor: 0, x: startPos.x, z: startPos.z, yaw: -Math.PI / 2, pitch: 0, vy: 0, onGround: true };
+  camera.position.set(player.x, 1.65, player.z);
+  camera.rotation.set(player.pitch, player.yaw, 0);
+
+  let hasKey = false, doorOpen = false, won = false, locked = false;
+  let gameStartedAt = 0, elapsedSeconds = 0, collectedCoins = 0;
+  const discovered = Array.from({ length: N }, () => Array(N).fill(false));
+  const scoreValue = document.querySelector('#scoreValue'), timeValue = document.querySelector('#timeValue'), coinValue = document.querySelector('#coinValue'), minimap = document.querySelector('#minimap'), mapHint = document.querySelector('#mapHint');
+  const keys = {};
+  const overlay = document.querySelector('#overlay');
+
+  document.querySelector('#start').addEventListener('click', () => {
+    overlay.style.display = 'none';
+    gameStartedAt = performance.now();
+    canvas.requestPointerLock?.();
+  });
+
+  canvas.addEventListener('click', () => {
+    if (overlay.style.display === 'none' && !locked && !won) {
+      canvas.requestPointerLock?.();
+    }
+  });
+
+  document.addEventListener('pointerlockchange', () => {
+    locked = document.pointerLockElement === canvas;
+  });
+
+  document.addEventListener('mousemove', e => {
+    if (!locked) return;
+    player.yaw -= e.movementX * 0.0022;
+    player.pitch -= e.movementY * 0.0018;
+    player.pitch = Math.max(-1.35, Math.min(1.35, player.pitch));
+  });
+
+  document.addEventListener('keydown', e => {
+    keys[e.code] = true;
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  });
+  document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+  const toastEl = document.querySelector('#toast');
+  let toastTimer;
+  function toast(t) {
+    toastEl.textContent = t;
+    toastEl.style.opacity = 1;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.style.opacity = 0; }, 2200);
+  }
+
+  function syncFloorVisibility() {
+    for (let i = 0; i < floors.length; i++) {
+      floors[i].visible = (i === player.floor);
+    }
+  }
+
+  function nearPoint(point, dist = 1.35) {
+    const p = world(...point);
+    return Math.hypot(player.x - p.x, player.z - p.z) < dist;
+  }
+
+  function update() {
+    const f = player.floor;
+    document.querySelector('#floorLabel').textContent = (f + 1) + 'F';
+    document.querySelector('#status').textContent = `열쇠: ${hasKey ? '획득' : '미획득'}　|　문: ${doorOpen ? '열림' : '잠김'}`;
+    document.querySelector('#goalText').textContent = f === 0 ? 'A 계단을 찾으세요' : f === 1 ? (hasKey ? '다음 층 계단으로 이동하세요' : '열쇠를 획득하세요') : '출구를 찾으세요';
+    minimap.style.display = f === 2 ? 'block' : 'none';
+    mapHint.style.display = f === 2 ? 'block' : 'none';
+
+    if (f === 2) {
+      const here = cellAt(player.x, player.z);
+      for (let rr = here.r - 2; rr <= here.r + 2; rr++) for (let cc = here.c - 2; cc <= here.c + 2; cc++) {
+        if (rr >= 0 && cc >= 0 && rr < N && cc < N && Math.hypot(rr - here.r, cc - here.c) <= 2.6) discovered[rr][cc] = true;
+      }
+    }
+    for (const coin of coinObjects) if (!coin.collected && coin.floor === f && nearPoint([coin.cell.r, coin.cell.c], 1.05)) {
+      coin.collected = true; coin.object.visible = false; collectedCoins++; toast('코인 획득! +100 점');
+    }
+
+    if (f === 1 && cfg[1].key && !hasKey && nearPoint(cfg[1].key, 1.15)) {
+      hasKey = true;
+      if (keyObject) keyObject.visible = false;
+      toast('열쇠를 획득했습니다! 잠긴 문을 열 수 있습니다.');
+    }
+    if (f === 1 && !doorOpen && hasKey && nearPoint(cfg[1].door, 1.55)) {
+      doorOpen = true;
+      if (doorObject) doorObject.visible = false;
+      toast('잠긴 문이 열렸습니다! 계단으로 이동하세요.');
+    }
+    if (f === 0 && nearPoint(cfg[0].stairs, 1.25)) {
+      player.floor = 1;
+      const p = world(...cfg[1].start);
+      player.x = p.x; player.z = p.z;
+      syncFloorVisibility();
+      toast('2층에 도착했습니다. 열쇠를 찾으세요.');
+    } else if (f === 1 && nearPoint(cfg[1].stairs, 1.25)) {
+      player.floor = 2;
+      const p = world(...cfg[2].start);
+      player.x = p.x; player.z = p.z;
+      player.yaw = -Math.PI / 2;
+      syncFloorVisibility();
+      toast('3층에 도착했습니다. 출구를 찾으세요.');
+    } else if (f === 2 && cfg[2].exit && nearPoint(cfg[2].exit, 1.35)) {
+      won = true;
+      document.exitPointerLock?.();
+      overlay.style.display = 'flex';
+      document.querySelector('#dialog').innerHTML = `<h1>탈출 성공! 🎉</h1><p>3개 층의 미로를 모두 통과했습니다.</p><p class="small">최종 점수: ${Math.max(0, 1000 - Math.floor(elapsedSeconds * 2) + collectedCoins * 100)} · 코인: ${collectedCoins}개 · 시간: ${Math.floor(elapsedSeconds/60)}분 ${Math.floor(elapsedSeconds%60)}초</p><p class="small">다시 시작하면 열쇠와 출구 위치가 새롭게 바뀝니다.</p><button id="start">다시 시작</button>`;
+      document.querySelector('#start').onclick = () => location.reload();
+    }
+  }
+
+
+  function drawMap() {
+    if (player.floor !== 2) return;
+    const ctx = minimap.getContext('2d'), size = minimap.width, cell = size / N;
+    ctx.clearRect(0, 0, size, size); ctx.fillStyle = '#061423'; ctx.fillRect(0, 0, size, size);
+    const rows = MAPS[2].split('\n');
+    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) if (discovered[r][c]) {
+      ctx.fillStyle = rows[r][c] === '#' ? '#8195a4' : '#183b51'; ctx.fillRect(c*cell, r*cell, cell-.45, cell-.45);
+    }
+    for (const coin of coinObjects) if (coin.floor === 2 && !coin.collected && discovered[coin.cell.r][coin.cell.c]) { ctx.fillStyle='#ffe05b'; ctx.beginPath(); ctx.arc((coin.cell.c+.5)*cell,(coin.cell.r+.5)*cell,3,0,Math.PI*2); ctx.fill(); }
+    if (cfg[2].exit && discovered[cfg[2].exit[0]][cfg[2].exit[1]]) { ctx.fillStyle='#ff55df'; ctx.fillRect((cfg[2].exit[1]+.25)*cell,(cfg[2].exit[0]+.25)*cell,cell*.5,cell*.5); }
+    const p = cellAt(player.x, player.z); ctx.fillStyle='#68efff'; ctx.beginPath(); ctx.arc((p.c+.5)*cell,(p.r+.5)*cell,4,0,Math.PI*2); ctx.fill();
+  }
+  function updateScore(now) {
+    if (!gameStartedAt || won) return;
+    elapsedSeconds = Math.max(0, (now - gameStartedAt) / 1000);
+    const score = Math.max(0, 1000 - Math.floor(elapsedSeconds * 2) + collectedCoins * 100);
+    scoreValue.textContent = score.toString().padStart(4, '0');
+    const total = Math.floor(elapsedSeconds), mm = String(Math.floor(total / 60)).padStart(2,'0'), ss = String(total % 60).padStart(2,'0');
+    timeValue.textContent = `${mm}:${ss}`; coinValue.textContent = collectedCoins;
+  }
+
+  let last = performance.now();
+  function animate(now) {
+    requestAnimationFrame(animate);
+    const dt = Math.min((now - last) / 1000, 0.04);
+    last = now;
+
+    if (!won) {
+      const forward = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+      const side = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+      const speed = (keys.ShiftLeft || keys.ShiftRight ? 8.2 : 5.2) * dt;
+      const len = Math.hypot(forward, side) || 1;
+      const dx = (-Math.sin(player.yaw) * forward + Math.cos(player.yaw) * side) / len * speed;
+      const dz = (-Math.cos(player.yaw) * forward - Math.sin(player.yaw) * side) / len * speed;
+      const rad = 0.28;
+
+      if (!blocked(player.x + dx + Math.sign(dx) * rad, player.z, player.floor)) player.x += dx;
+      if (!blocked(player.x, player.z + dz + Math.sign(dz) * rad, player.floor)) player.z += dz;
+
+      if (keys.Space && player.onGround) {
+        player.vy = 5.2;
+        player.onGround = false;
+      }
+      player.vy -= 13 * dt;
+      let py = 1.65 + player.vy * dt;
+      if (py <= 1.65) {
+        py = 1.65;
+        player.vy = 0;
+        player.onGround = true;
+      }
+
+      camera.position.set(player.x, player.floor * FLOOR_H + py, player.z);
+      camera.rotation.set(player.pitch, player.yaw, 0);
+      if (keyObject && keyObject.visible) {
+        keyObject.rotation.y += dt * 1.8;
+      }
+      for (const coin of coinObjects) if (coin.object.visible) {
+        coin.object.rotation.y += dt * 2.2;
+        coin.object.position.y = coin.baseY + Math.sin(now * 0.004 + coin.cell.r + coin.cell.c) * 0.08;
+      }
+      for (const v of visualAnimations) {
+        if (v.type === 'teleport') { v.group.rotation.y += dt * .55; v.group.children[2].rotation.z += dt * 1.7; }
+        if (v.type === 'exit') { v.group.rotation.y += dt * .22; v.group.children[1].rotation.z -= dt * 1.5; v.group.children[2].rotation.z += dt * 2.2; }
+        if (v.type === 'start') { v.group.children[1].rotation.z += dt * .9; v.group.children[3].rotation.z -= dt * 1.4; }
+      }
+      update();
+      drawMap();
+      updateScore(now);
+    }
+
+    renderer.render(scene, camera);
+  }
+
+  syncFloorVisibility();
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+} catch (err) {
+  showErr(err);
+}
+</script>
+</body>
+</html>

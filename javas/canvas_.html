@@ -1,0 +1,27 @@
+<style>
+  #myCanvas {
+    display: block;
+    border: 2px solid #00ffd5;
+  }
+
+  .canvas-size {
+    margin: 8px 0 0;
+  }
+</style>
+
+<canvas id="myCanvas" width="600" height="400"></canvas>
+<p class="canvas-size">Canvas size: 600 × 400 px</p>
+
+<script>
+const canvas = document.getElementById("myCanvas");
+const ctx = canvas.getContext("2d");
+ctx.beginPath();
+ctx.moveTo(220, 120);
+ctx.lineTo(440, 120);
+ctx.lineTo(380, 280);
+ctx.lineTo(160, 280);
+ctx.closePath();
+ctx.fillStyle = "gold";
+ctx.fill();
+ctx.stroke();
+</script>

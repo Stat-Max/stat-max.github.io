@@ -1,0 +1,29 @@
+<style>
+  #myCanvas {
+    display: block;
+    border: 2px solid #00ffd5;
+  }
+
+  .canvas-size {
+    margin: 8px 0 0;
+  }
+</style>
+
+<canvas id="myCanvas" width="600" height="400"></canvas>
+<p class="canvas-size">Canvas size: 600 × 400 px</p>
+
+<script>
+const canvas = document.getElementById("myCanvas");
+const ctx = canvas.getContext("2d");
+ctx.font = "bold 32px Arial";
+ctx.fillStyle = "navy";
+ctx.fillText("Hello Canvas!", 45, 75);
+
+ctx.font = "bold 28px Arial";
+ctx.strokeStyle = "tomato";
+ctx.strokeText("JavaScript", 45, 135);
+
+ctx.font = "bold 32px Arial";
+ctx.fillStyle = "black";
+ctx.fillText("20260643 채은호", 45, 210);
+</script>

@@ -1,0 +1,39 @@
+<style>
+  #myCanvas {
+    display: block;
+    border: 2px solid #00ffd5;
+  }
+
+  .canvas-size {
+    margin: 8px 0 0;
+  }
+</style>
+
+<canvas id="myCanvas" width="600" height="400"></canvas>
+<p class="canvas-size">Canvas size: 600 × 400 px</p>
+
+<script>
+const canvas = document.getElementById("myCanvas");
+const ctx = canvas.getContext("2d");
+ctx.fillStyle = "skyblue";
+ctx.fillRect(40, 35, 180, 110);
+
+ctx.strokeStyle = "red";
+ctx.lineWidth = 4;
+ctx.strokeRect(220, 35, 180, 110);
+
+ctx.fillStyle = "yellow";
+ctx.fillRect(40, 140, 180, 110);
+
+ctx.strokeStyle = "black";
+ctx.lineWidth = 4;
+ctx.strokeRect(220, 140, 180, 110);
+
+ctx.beginPath();
+ctx.moveTo(50, 140);
+ctx.lineTo(180, 35);
+ctx.lineTo(310, 140);
+ctx.strokeStyle = "blue";
+ctx.lineWidth = 5;
+ctx.stroke();
+</script>

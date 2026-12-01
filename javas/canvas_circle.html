@@ -1,0 +1,67 @@
+<style>
+  #myCanvas {
+    display: block;
+    border: 2px solid #00ffd5;
+  }
+
+  .canvas-size {
+    margin: 8px 0 0;
+  }
+</style>
+
+<canvas id="myCanvas" width="600" height="400"></canvas>
+<p class="canvas-size">Canvas size: 600 × 400 px</p>
+
+<script>
+const canvas = document.getElementById("myCanvas");
+const ctx = canvas.getContext("2d");
+ctx.beginPath();
+ctx.arc(180, 95, 60, 0, Math.PI * 2);
+ctx.fillStyle = "red";
+ctx.fill();
+ctx.strokeStyle = "#333";
+ctx.stroke();
+ctx.beginPath();
+ctx.arc(150, 145, 60, 0, Math.PI * 2);
+ctx.fillStyle = "blue";
+ctx.fill();
+ctx.strokeStyle = "#333";
+ctx.stroke();
+ctx.beginPath();
+ctx.arc(210, 145, 60, 0, Math.PI * 2);
+ctx.fillStyle = "green";
+ctx.fill();
+ctx.strokeStyle = "#333";
+ctx.stroke();
+ctx.beginPath();
+ctx.arc(300, 250, 60, 0.00000000001, Math.PI * 0.1);
+ctx.fillStyle = "yellow";
+ctx.fill();
+ctx.strokeStyle = "#333";
+ctx.stroke();
+
+function drawUpperSemicircle(cx, cy, radius, color) {
+  ctx.beginPath();
+  ctx.moveTo(cx - radius, cy);
+  ctx.arc(cx, cy, radius, Math.PI, Math.PI * 2, false);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = "#333";
+  ctx.stroke();
+}
+
+function drawLowerSemicircle(cx, cy, radius, color) {
+  ctx.beginPath();
+  ctx.moveTo(cx + radius, cy);
+  ctx.arc(cx, cy, radius, 0, Math.PI, false);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = "#333";
+  ctx.stroke();
+}
+
+drawUpperSemicircle(470, 240, 55, "#ff9800");
+drawLowerSemicircle(470, 240, 55, "#9c27b0");
+</script>
