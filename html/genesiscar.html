@@ -17846,6 +17846,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
 /* =========================================================================
    설정
@@ -17870,7 +17871,7 @@ const VIEWS = {   // 차량 전면 = +X, 높이 = +Y
   quarter: { pos: [5.7, 1.9, 5.3],   target: [0, 0.62, 0] },
 };
 // 램프 폴백 형상 (Blender 스크립트 CFG와 같은 값, 단위 m) — 원본 glb에 램프 머티리얼이 없을 때 사용
-// ---- DOOR_SPLIT_BEGIN (a pure function also included in genasiscar.html as-is)
+// ---- DOOR_SPLIT_BEGIN (a pure function also included in genesiscar.html as-is)
 // Coords: X = length (front +X), Y = height (ground 0), Z = width (+Z = right side of car)
 const DOOR_CFG = {
   sideMinZ: 0.45,             // Outer skin only (|z| >= this)
@@ -18006,7 +18007,66 @@ function splitGlass(part) {
   };
   return { solid: pack(solid), glass: pack(glass) };
 }
-// ---- SURFACE_FIT_BEGIN (pure functions: fit a smooth patch over a torn generated mesh)
+// ---- SURFACE_FIT_BEGIN
+// Rounded rectangle outline (CCW), rb = bottom corner radius, rt = top corner radius
+function roundRect(u0, u1, v0, v1, rb = 0.04, rt = 0.015, seg = 6) {
+  const pts = [];
+  const arc = (cu, cv, r, a0) => { for (let i = 0; i <= seg; i++) { const a = a0 + (Math.PI / 2) * (i / seg); pts.push([cu + Math.cos(a) * r, cv + Math.sin(a) * r]); } };
+  arc(u1 - rb, v0 + rb, rb, -Math.PI / 2);
+  arc(u1 - rt, v1 - rt, rt, 0);
+  arc(u0 + rt, v1 - rt, rt, Math.PI / 2);
+  arc(u0 + rb, v0 + rb, rb, Math.PI);
+  return pts;
+}
+// Band along the outer edge of a polygon (window frame): extends outward from w0 to w1 within the plane
+function ringBandRaw(poly, f, w0, w1, inset, toXYZ, skip = () => false, step = 0.02) {
+  const cu = poly.reduce((s, p) => s + p[0], 0) / poly.length, cv = poly.reduce((s, p) => s + p[1], 0) / poly.length;
+  const out = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    if (skip(a, b)) continue;
+    let nu = b[1] - a[1], nv = -(b[0] - a[0]);
+    const l = Math.hypot(nu, nv) || 1; nu /= l; nv /= l;
+    if ((a[0] - cu) * nu + (a[1] - cv) * nv < 0) { nu = -nu; nv = -nv; }
+    const seg = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
+    for (let k = 0; k < seg; k++) {
+      const p = [a[0] + ((b[0] - a[0]) * k) / seg, a[1] + ((b[1] - a[1]) * k) / seg];
+      const q = [a[0] + ((b[0] - a[0]) * (k + 1)) / seg, a[1] + ((b[1] - a[1]) * (k + 1)) / seg];
+      const P = (pt, w) => { const u = pt[0] + nu * w, v = pt[1] + nv * w; return toXYZ(u, v, f(u, v) - inset); };
+      const p0 = P(p, w0), q0 = P(q, w0), q1 = P(q, w1), p1 = P(p, w1);
+      out.push(...p0, ...q0, ...q1, ...p0, ...q1, ...p1);
+    }
+  }
+  return { position: new Float32Array(out) };
+}
+// Beltline band: connects the skin top (h=f) and glass bottom (h=g) at height v
+function beltBandRaw(u0, u1, v, f, g, toXYZ, step = 0.02) {
+  const out = [], n = Math.max(2, Math.ceil((u1 - u0) / step));
+  for (let i = 0; i < n; i++) {
+    const a = u0 + ((u1 - u0) * i) / n, b = u0 + ((u1 - u0) * (i + 1)) / n;
+    const A0 = toXYZ(a, v, f(a, v)), B0 = toXYZ(b, v, f(b, v)), B1 = toXYZ(b, v + 0.004, g(b, v)), A1 = toXYZ(a, v + 0.004, g(a, v));
+    out.push(...A0, ...B0, ...B1, ...A0, ...B1, ...A1);
+  }
+  return { position: new Float32Array(out) };
+}
+// Strip along the hull outline between two insets (door edge thickness / door-frame weatherstrip)
+function edgeStripRaw(hull, f, insetA, insetB, toXYZ, step = 0.03) {
+  const loop = [];
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i], b = hull[(i + 1) % hull.length];
+    const seg = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
+    for (let k = 0; k < seg; k++) loop.push([a[0] + ((b[0] - a[0]) * k) / seg, a[1] + ((b[1] - a[1]) * k) / seg]);
+  }
+  const out = [];
+  for (let i = 0; i < loop.length; i++) {
+    const p = loop[i], q = loop[(i + 1) % loop.length];
+    const pA = toXYZ(p[0], p[1], f(p[0], p[1]) - insetA), qA = toXYZ(q[0], q[1], f(q[0], q[1]) - insetA);
+    const pB = toXYZ(p[0], p[1], f(p[0], p[1]) - insetB), qB = toXYZ(q[0], q[1], f(q[0], q[1]) - insetB);
+    out.push(...pA, ...qA, ...qB, ...pA, ...qB, ...pB);
+  }
+  return { position: new Float32Array(out) };
+}
+// (pure functions: fit a smooth patch over a torn generated mesh)
 function convexHull2D(pts) {
   const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
@@ -18056,11 +18116,11 @@ function robustFit(samples, iters = 4, floor = 0.006) {
   return { f, inliers: S };
 }
 // samples [[u,v,h]] -> triangles of a grid patch clipped to the convex hull (positions given by toXYZ(u,v,h))
-function surfacePatchRaw(samples, toXYZ, cell = 0.025, shrink = 0) {
+function surfacePatchRaw(samples, toXYZ, cell = 0.025, shrink = 0, poly = null) {
   if (samples.length < 12) return null;
   const { f, inliers } = robustFit(samples);
-  let hull = convexHull2D(inliers.map(([u, v]) => [u, v]));
-  if (shrink) {
+  let hull = poly ? poly.slice() : convexHull2D(inliers.map(([u, v]) => [u, v]));
+  if (shrink && !poly) {
     const cu = hull.reduce((s, p) => s + p[0], 0) / hull.length, cv = hull.reduce((s, p) => s + p[1], 0) / hull.length;
     hull = hull.map(([u, v]) => { const d = Math.hypot(u - cu, v - cv) || 1; return [u - ((u - cu) / d) * shrink, v - ((v - cv) / d) * shrink]; });
   }
@@ -18391,6 +18451,7 @@ function installModel(gltf, label) {
     model = repairRawBase(model);
     if (!names.has('Headlight_LED')) addFallbackLamps(model);
     buildDoors(model);
+    buildFrontRear(model);
   } else {
     const box = new THREE.Box3().setFromObject(model);
     const c = box.getCenter(new THREE.Vector3());
@@ -18427,6 +18488,18 @@ const doors = [];          // { key, pivot, sign, angle, target, level, meshes }
 const leather = new THREE.MeshStandardMaterial({ name: 'Interior_Leather', color: 0x2b2420, roughness: 0.7, side: THREE.DoubleSide });
 const trimDark = new THREE.MeshStandardMaterial({ name: 'Interior_Dark', color: 0x121416, roughness: 0.85, side: THREE.DoubleSide });
 const copperTrim = new THREE.MeshStandardMaterial({ name: 'Interior_Copper', color: 0xb87333, metalness: 1, roughness: 0.3 });
+const seatLeather = new THREE.MeshStandardMaterial({ name: 'Interior_SeatLeather', color: 0x5b3e2c, roughness: 0.62 });   // 하바나 브라운
+const stitchMat = new THREE.MeshStandardMaterial({ name: 'Interior_Stitch', color: 0xc9a27a, roughness: 0.8 });
+const chromeMat = new THREE.MeshStandardMaterial({ name: 'Chrome', color: 0xdfe1e4, metalness: 1, roughness: 0.12 });
+const woodMat = new THREE.MeshStandardMaterial({ name: 'Interior_Wood', color: 0x3a281d, roughness: 0.55 });
+const rubberMat = new THREE.MeshStandardMaterial({ name: 'Weatherstrip', color: 0x0c0d0e, roughness: 0.9, side: THREE.DoubleSide });
+const speakerMat = new THREE.MeshStandardMaterial({ name: 'Speaker_Grille', color: 0x6d7075, metalness: 0.8, roughness: 0.45 });
+// 둥근 박스 헬퍼
+const rbox = (w, h, d, mat, r = 0.012) => {
+  const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 3, Math.min(r, w / 2.2, h / 2.2, d / 2.2)), mat);
+  m.castShadow = m.receiveShadow = true;
+  return m;
+};
 
 function geomFrom(part, dx = 0, dz = 0) {
   const g = new THREE.BufferGeometry();
@@ -18544,48 +18617,439 @@ function buildDoors(group) {
     g.name = 'Glass_Quarter'; g.renderOrder = 2; group.add(g);
   }
 
+  const BELT = 0.945;                                   // 벨트라인 높이 (창 하단)
+  const dloBlack = new THREE.MeshStandardMaterial({ name: 'DLO_Black', color: 0x060708, roughness: 0.18, metalness: 0.3, side: THREE.DoubleSide });
+  const beltChrome = new THREE.MeshStandardMaterial({ name: 'Belt_Chrome', color: 0xd9dbde, metalness: 1, roughness: 0.15, side: THREE.DoubleSide });
   for (const key of ['FL', 'FR', 'RL', 'RR']) {
     if (!parts[key].count) continue;
     const cfg = key[0] === 'F' ? DOOR_CFG.front : DOOR_CFG.rear;
     const sign = key[1] === 'R' ? 1 : -1;                    // +Z = 차량 오른쪽
-    const hinge = new THREE.Vector3(cfg.hingeX, 0, sign * DOOR_CFG.hingeZ);
-    const pivot = new THREE.Group();
-    pivot.position.copy(hinge);
-    pivot.name = `Door_${key}`;
+    const front = key[0] === 'F', driver = key === 'FL';
+    const [x0, x1] = cfg.x;                                  // x0 = 문 뒤끝, x1 = 문 앞끝(힌지 쪽)
+    const len = x1 - x0;
     const dg = splitGlass(parts[key]);
-    const hx = hinge.x, hz = hinge.z;
-    // 원본 바깥 패널 (구멍이 있음)
-    const outer = new THREE.Mesh(geomFrom(dg.solid, -hx, -hz), body.material);
-    const meshes = [outer];
-    // 바깥 패널 곡면을 맞춘 매끈한 도장 스킨(1.2cm 안쪽) → 구멍이 보여도 도장면으로 막힘
+
+    // 바깥 스킨 곡면 / 유리 곡면 피팅 (|z| = f(x, y))
     const skin = vertsOf(dg.solid.position, (x, y) => y > 0.28 && y < 0.93).map(([x, y, z]) => [x, y, Math.abs(z)]);
-    const at = (inset) => (u, v, h) => [u - hx, v, sign * (h - inset) - hz];
-    const paintSkin = patchMesh(surfacePatchRaw(skin, at(0.012), 0.025, 0.01), body.material, `Door_${key}_skin`);
-    // 안쪽 도어 트림(가죽, 4.5cm 안쪽)
-    const trim = patchMesh(surfacePatchRaw(skin, at(0.045), 0.025, 0.02), leather, `Door_${key}_trim`);
-    // 창: 곡면을 맞춘 유리 1장
     const glassS = vertsOf(dg.glass.position).map(([x, y, z]) => [x, y, Math.abs(z)]);
-    const pane = patchMesh(surfacePatchRaw(glassS, at(0.004), 0.025, 0.008), glassMat, `Door_${key}_glass`);
-    if (pane) pane.renderOrder = 2;
-    for (const m of [paintSkin, trim, pane]) if (m) meshes.push(m);
-    // 트림 디테일: 암레스트 + 벨트라인 코퍼 가니시
-    const [x0, x1] = cfg.x;
-    const len = x1 - x0, cx = (x0 + x1) / 2 - hx;
-    const zTrim = sign * 0.755 - hz;                       // 트림 면 (바깥 스킨 ≈0.80 - 4.5cm)
-    const arm = new THREE.Mesh(new THREE.BoxGeometry(len * 0.62, 0.035, 0.07), leather);
-    arm.position.set(cx - len * 0.05, 0.70, zTrim - sign * 0.035);
-    const strip = new THREE.Mesh(new THREE.BoxGeometry(len * 0.86, 0.008, 0.012), copperTrim);
-    strip.position.set(cx, 0.88, zTrim - sign * 0.006);
-    const handle = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.022, 0.018), copperTrim);
-    handle.position.set(x1 - hx - (key[0] === 'F' ? 0.30 : 0.22), 0.80, zTrim - sign * 0.01);
-    meshes.push(arm, strip, handle);
-    for (const m of meshes) { m.castShadow = m !== pane; m.receiveShadow = true; pivot.add(m); }
+    if (skin.length < 12) continue;
+    const f = robustFit(skin).f;
+    const g = glassS.length >= 12 ? robustFit(glassS).f : (u, v) => f(u, v) - 0.04;
+
+    // 힌지: 문 앞끝의 가장 바깥선 → 열릴 때 문짝이 펜더 쪽으로 파고들지 않음
+    let fmax = 0;
+    for (let v = 0.27; v <= BELT; v += 0.01) fmax = Math.max(fmax, f(x1, v));
+    const hx = x1, hz = sign * (fmax + 0.004);
+    const pivot = new THREE.Group();
+    pivot.position.set(hx, 0, hz);
+    pivot.name = `Door_${key}`;
+    const toLocal = (u, v, h) => [u - hx, v, sign * h - hz];
+    const toWorld = (u, v, h) => [u, v, sign * h];
+    const at = (inset) => (u, v, h) => toLocal(u, v, h - inset);
+    const meshes = [];
+    const add = (m) => { if (m) meshes.push(m); return m; };
+
+    // 문 윤곽: 깨끗한 라운드 사각형 (위는 벨트라인까지)
+    const outline = roundRect(x0 + 0.004, x1 - 0.004, 0.242, BELT, 0.045, 0.012);   // 하단 = 문 절단선(0.24)
+    add(patchMesh(surfacePatchRaw(skin, at(0), 0.025, 0, outline), body.material, `Door_${key}_skin`));
+    add(patchMesh(edgeStripRaw(outline, f, 0, 0.045, toLocal), body.material, `Door_${key}_shutface`));
+    add(patchMesh(surfacePatchRaw(skin, at(0.045), 0.025, 0, roundRect(x0 + 0.012, x1 - 0.012, 0.28, BELT - 0.01, 0.04, 0.01)), leather, `Door_${key}_trim`));
+    // 벨트라인 크롬 몰딩 (스킨 상단 ~ 유리 하단 연결)
+    add(patchMesh(beltBandRaw(x0 + 0.006, x1 - 0.006, BELT, f, g, toLocal), beltChrome, `Door_${key}_belt`));
+
+    // 창: 유리 곡면 1장 + 블랙 하이그로시 윈도 프레임 + 크롬 라인
+    if (glassS.length >= 12) {
+      const hull = convexHull2D(robustFit(glassS).inliers.map(([u, v]) => [u, v]))
+        .map(([u, v]) => [Math.min(Math.max(u, x0 + 0.03), x1 - 0.03), Math.max(v, BELT + 0.004)]);
+      const pane = add(patchMesh(surfacePatchRaw(glassS, toLocal, 0.025, 0, hull), glassMat, `Door_${key}_glass`));
+      if (pane) pane.renderOrder = 2;
+      const bottom = (a, b2) => a[1] < BELT + 0.02 && b2[1] < BELT + 0.02;
+      add(patchMesh(ringBandRaw(hull, g, 0, 0.026, -0.002, toLocal, bottom), dloBlack, `Door_${key}_frame`));
+      add(patchMesh(ringBandRaw(hull, g, 0.026, 0.034, -0.003, toLocal, bottom), beltChrome, `Door_${key}_frameChrome`));
+    }
+    // 사이드미러: 원본 형상 유지 (앞문)
+    if (front) {
+      const mir = filterTris(dg.solid, (x, y, z) => y > 0.9 && Math.abs(z) > 0.82).yes;
+      if (mir.count) add(new THREE.Mesh(geomFrom(mir, -hx, -hz), body.material));
+    }
+
+    // 차체 쪽 문틀 웨더스트립
+    const seal = patchMesh(edgeStripRaw(outline, f, 0.004, 0.07, toWorld), rubberMat, `DoorFrame_${key}_seal`);
+    if (seal) { seal.receiveShadow = true; group.add(seal); }
+    // 차체 문턱 스커프 플레이트 (브러시드 메탈 + 코퍼 라인)
+    const sillX = (x0 + x1) / 2, sillZ = sign * (f(sillX, 0.30) - 0.06);
+    const scuff = rbox(len * 0.8, 0.006, 0.07, new THREE.MeshStandardMaterial({ color: 0x9a9da1, metalness: 1, roughness: 0.35 }), 0.003);
+    scuff.position.set(sillX, 0.246, sillZ); group.add(scuff);
+    const scuffLine = rbox(len * 0.7, 0.004, 0.006, copperTrim, 0.002);
+    scuffLine.position.set(sillX, 0.250, sillZ); group.add(scuffLine);
+
+    // 표면 위 배치: (x, y)에서 바깥 스킨 기준 d만큼 바깥(+) / 안쪽(-)
+    const place = (m, x, y, d) => { m.position.set(x - hx, y, sign * (f(x, y) + d) - hz); meshes.push(m); return m; };
+    const T = -0.045;
+
+    // ── 바깥 손잡이: 문 뒤끝 쪽, 벨트라인 9cm 아래, 스킨 위로 돌출된 크롬
+    const hxPos = x0 + (front ? 0.20 : 0.19);
+    place(rbox(0.19, 0.042, 0.005, rubberMat, 0.006), hxPos, 0.855, 0.0025);          // 손잡이 홈
+    place(rbox(0.17, 0.026, 0.024, chromeMat, 0.012), hxPos, 0.855, 0.014);           // 그립
+    if (front) place(rbox(0.035, 0.010, 0.006, chromeMat, 0.004), hxPos + 0.07, 0.874, 0.004);  // 터치 센서
+
+    // ── 안쪽 트림 디테일
+    place(rbox(len * 0.9, 0.05, 0.045, leather, 0.02), x0 + len * 0.5, 0.905, T - 0.02);
+    place(rbox(len * 0.78, 0.028, 0.012, woodMat, 0.006), x0 + len * 0.48, 0.858, T - 0.008);
+    place(rbox(len * 0.78, 0.005, 0.014, copperTrim, 0.002), x0 + len * 0.48, 0.840, T - 0.008);
+    place(rbox(len * 0.66, 0.20, 0.012, seatLeather, 0.01), x0 + len * 0.47, 0.73, T - 0.007);
+    place(rbox(len * 0.62, 0.004, 0.013, stitchMat, 0.002), x0 + len * 0.47, 0.828, T - 0.008);
+    const ihx = x1 - (front ? 0.17 : 0.13);
+    place(rbox(0.13, 0.045, 0.014, trimDark, 0.008), ihx, 0.815, T - 0.004);
+    place(rbox(0.11, 0.016, 0.022, chromeMat, 0.008), ihx, 0.815, T - 0.016);
+    place(rbox(len * 0.56, 0.045, 0.085, leather, 0.02), x0 + len * 0.42, 0.645, T - 0.045);
+    place(rbox(0.12, 0.05, 0.03, trimDark, 0.01), x0 + len * 0.30, 0.68, T - 0.012);
+    // 창문 스위치: 암레스트 앞쪽 끝 위에 얹힘 (암레스트 x 범위 안쪽으로)
+    const armFront = x0 + len * 0.70;
+    const swW = driver ? 0.17 : 0.07;
+    const swX = armFront - swW / 2 - 0.03;
+    place(rbox(swW, 0.010, 0.06, trimDark, 0.004), swX, 0.672, T - 0.09);
+    const nSw = driver ? 4 : 1;
+    for (let i = 0; i < nSw; i++) place(rbox(0.024, 0.010, 0.028, chromeMat, 0.004), swX + (i - (nSw - 1) / 2) * 0.036, 0.680, T - 0.09);
+    if (driver) place(rbox(0.03, 0.008, 0.02, copperTrim, 0.003), swX - swW / 2 - 0.025, 0.676, T - 0.09);   // 미러 조절 노브
+
+    // 실내 벨트 웨더스트립(창 하단 안쪽 고무)
+    place(rbox(len * 0.92, 0.012, 0.03, rubberMat, 0.004), x0 + len * 0.5, BELT - 0.004, -0.032);
+    // 문 하단 커티시 램프(열렸을 때 빨간 경고등)
+    place(rbox(0.06, 0.012, 0.012, new THREE.MeshStandardMaterial({ color: 0x220000, emissive: 0xff1a10, emissiveIntensity: 1.2 }), 0.004), x0 + 0.12, 0.30, T - 0.006);
+    // 도어 힌지 2개 + 체커 스트랩 (문 앞끝, 피벗 축 위)
+    const hingeMat = new THREE.MeshStandardMaterial({ color: 0x2a2c2f, metalness: 0.9, roughness: 0.4 });
+    for (const y of [0.42, 0.78]) {
+      const knuckle = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.06, 16), hingeMat);
+      knuckle.position.set(0, y, -sign * 0.035); meshes.push(knuckle);
+      const leaf = rbox(0.05, 0.05, 0.008, hingeMat, 0.003);
+      leaf.position.set(-0.03, y, -sign * 0.04); meshes.push(leaf);
+    }
+    const strap = rbox(0.12, 0.018, 0.012, hingeMat, 0.004);
+    strap.position.set(0.02, 0.60, -sign * 0.05); meshes.push(strap);
+    place(rbox(len * 0.58, 0.11, 0.055, trimDark, 0.015), x0 + len * 0.45, 0.385, T - 0.03);
+    place(rbox(len * 0.58, 0.006, 0.058, chromeMat, 0.003), x0 + len * 0.45, 0.443, T - 0.03);
+    const spR = front ? 0.075 : 0.062, spX = x1 - (front ? 0.24 : 0.20);
+    const spk = new THREE.Mesh(new THREE.CylinderGeometry(spR, spR, 0.012, 40), speakerMat);
+    spk.rotation.x = Math.PI / 2;
+    place(spk, spX, 0.50, T - 0.006);
+    place(new THREE.Mesh(new THREE.TorusGeometry(spR + 0.006, 0.004, 8, 48), copperTrim), spX, 0.50, T - 0.012);
+
+    for (const m of meshes) { m.castShadow = !m.material.transparent; m.receiveShadow = true; pivot.add(m); }
     group.add(pivot);
     const door = { key, pivot, sign, angle: THREE.MathUtils.degToRad(cfg.angle), target: 0, level: 0, meshes };
     meshes.forEach((m) => (m.userData.door = door));
     doors.push(door);
   }
   group.add(buildCabin());
+}
+
+
+/* =========================================================================
+   앞·뒤 디테일: 차체 표면에 레이캐스트로 맞춰 붙인다
+   (차량 제조사 로고는 상표라 재현하지 않고, 오리지널 배지를 사용)
+   ========================================================================= */
+function makeProbe(body, front) {
+  const P = body.geometry.attributes.position.array;
+  let xmax = -Infinity, xmin = Infinity;
+  for (let i = 0; i < P.length; i += 3) { xmax = Math.max(xmax, P[i]); xmin = Math.min(xmin, P[i]); }
+  const lim = front ? xmax - 0.75 : xmin + 0.75, keep = [];
+  for (let t = 0; t < P.length; t += 9) {
+    const cx = (P[t] + P[t + 3] + P[t + 6]) / 3;
+    if (front ? cx > lim : cx < lim) for (let k = 0; k < 9; k++) keep.push(P[t + k]);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(keep, 3));
+  g.computeBoundingSphere();
+  const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+  mesh.updateMatrixWorld(true);
+  const dir = front ? -1 : 1, edge = front ? xmax : xmin;
+  const rc = new THREE.Raycaster(), dv = new THREE.Vector3(dir, 0, 0);
+  const hit = (z, y) => {
+    rc.set(new THREE.Vector3(edge - dir * 0.5, y, z), dv);
+    const h = rc.intersectObject(mesh, false)[0];
+    return h && Math.abs(h.point.x - edge) < 0.75 ? h.point.clone() : null;
+  };
+  return {
+    out: -dir,
+    at(z, y, off = 0) { const p = hit(z, y); if (p) p.x += -dir * off; return p; },
+    normal(z, y) {
+      const e = 0.045, a = hit(z - e, y), b = hit(z + e, y), c = hit(z, y - e), d = hit(z, y + e);
+      if (!a || !b || !c || !d) return new THREE.Vector3(-dir, 0, 0);
+      const n = b.sub(a).cross(d.sub(c)).normalize();
+      if (n.x * -dir < 0) n.negate();
+      return n;
+    },
+  };
+}
+const Z = new THREE.Vector3(0, 0, 1);
+// 수평 유지 회전: 법선을 정면(+Z)으로 하되 롤(비틀림) 없이 위쪽을 +Y로 고정
+function orientLevel(obj, n) {
+  const zA = n.clone().normalize();
+  const xA = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), zA);
+  if (xA.lengthSq() < 1e-6) xA.set(1, 0, 0);
+  xA.normalize();
+  const yA = new THREE.Vector3().crossVectors(zA, xA);
+  obj.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(xA, yA, zA));
+}
+function stick(obj, pr, z, y, off) {                // 표면 (z, y)에 붙이고 법선 방향으로 (롤 없이) 회전, 오브젝트 정면 = +Z
+  const p = pr.at(z, y, off);
+  if (!p) return null;
+  obj.position.copy(p);
+  orientLevel(obj, pr.normal(z, y));
+  return obj;
+}
+// 번호판: 좌우로는 똑바로, 위아래 기울기(피치)만 범퍼 경사에 맞추고, 차체와의 틈은 평평한 브래킷으로 채움
+function mountPlate(pr, z, y, w, h, clear, plateMat, bracketMat) {
+  const out = pr.out;                                   // +1 = 앞(+X), -1 = 뒤(-X)
+  const hits = [];
+  for (const dz of [-0.5, -0.25, 0, 0.25, 0.5]) for (const dy of [-0.5, -0.25, 0, 0.25, 0.5]) {
+    const p = pr.at(z + dz * w, y + dy * h, 0);
+    if (p) hits.push(p);
+  }
+  if (hits.length < 6) return null;
+  // x = a + b (y - y0) 최소제곱 → 피치
+  const my = hits.reduce((s, p) => s + p.y, 0) / hits.length, mx = hits.reduce((s, p) => s + p.x, 0) / hits.length;
+  let sxy = 0, syy = 0;
+  for (const p of hits) { sxy += (p.y - my) * (p.x - mx); syy += (p.y - my) ** 2; }
+  const b = THREE.MathUtils.clamp(syy ? sxy / syy : 0, -0.2, 0.2);   // 실차처럼 최대 ±11°
+  const planeAt = (yy) => mx + b * (yy - my);
+  const n = new THREE.Vector3(out, -out * b, 0).multiplyScalar(out > 0 ? 1 : 1).normalize();
+  if (n.x * out < 0) n.negate();
+  // 기울인 평면을 가장 튀어나온 지점 + clear 만큼 밖으로
+  const cos = Math.abs(n.x);
+  let shift = -Infinity, back = 0;
+  for (const p of hits) shift = Math.max(shift, (p.x - planeAt(p.y)) * out * cos);
+  const center = new THREE.Vector3(planeAt(y), y, z).addScaledVector(n, shift + clear);
+  for (const p of hits) back = Math.max(back, (center.x - (p.x)) * out * cos + (p.y - y) * n.y * 0);
+  const depth = Math.min(Math.max(back + 0.012, 0.02), 0.16);  // 가장 깊은 모서리까지 닿는 브래킷
+  const g = new THREE.Group();
+  g.position.copy(center);
+  orientLevel(g, n);
+  const plate = new THREE.Mesh(new THREE.PlaneGeometry(w, h), plateMat);
+  plate.position.z = 0.0015;
+  const bracket = rbox(w + 0.024, h + 0.022, depth, bracketMat, 0.008);
+  bracket.position.z = -depth / 2;
+  g.add(bracket, plate);
+  for (const bz of [-w * 0.36, w * 0.36]) {               // 고정 볼트
+    const bolt = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.004, 16), chromeMat);
+    bolt.rotation.x = Math.PI / 2;
+    bolt.position.set(bz, h * 0.28, 0.003);
+    g.add(bolt);
+  }
+  g.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+  return g;
+}
+function clampPoly(u, v, poly) {
+  if (inPoly(u, v, poly)) return [u, v];
+  let best = null, bd = Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [ax, ay] = poly[j], [bx, by] = poly[i], ex = bx - ax, ey = by - ay;
+    const t = Math.max(0, Math.min(1, ((u - ax) * ex + (v - ay) * ey) / (ex * ex + ey * ey || 1)));
+    const px = ax + ex * t, py = ay + ey * t, d = (px - u) ** 2 + (py - v) ** 2;
+    if (d < bd) { bd = d; best = [px, py]; }
+  }
+  return best;
+}
+// 다각형(z, y) 영역을 차체 표면에 밀착시킨 패널
+function conformPatch(pr, poly, off, mat, cell = 0.02) {
+  const zs = poly.map((p) => p[0]), ys = poly.map((p) => p[1]);
+  const z0 = Math.min(...zs), z1 = Math.max(...zs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const nz = Math.max(2, Math.ceil((z1 - z0) / cell)), ny = Math.max(2, Math.ceil((y1 - y0) / cell));
+  const dz = (z1 - z0) / nz, dy = (y1 - y0) / ny, cache = new Map(), out = [];
+  const V = (i, j) => {
+    const k = i * 10000 + j;
+    if (!cache.has(k)) { const [u, v] = clampPoly(z0 + i * dz, y0 + j * dy, poly); cache.set(k, pr.at(u, v, off)); }
+    return cache.get(k);
+  };
+  for (let i = 0; i < nz; i++) for (let j = 0; j < ny; j++) {
+    const cs = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]];
+    if (!cs.some(([a, b]) => inPoly(z0 + a * dz, y0 + b * dy, poly)) && !inPoly(z0 + (i + 0.5) * dz, y0 + (j + 0.5) * dy, poly)) continue;
+    const [a, b, c, d] = cs.map(([x, y]) => V(x, y));
+    if (!a || !b || !c || !d) continue;
+    out.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, a.x, a.y, a.z, c.x, c.y, c.z, d.x, d.y, d.z);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(out, 3));
+  g.computeVertexNormals();
+  const m = new THREE.Mesh(g, mat); m.receiveShadow = true;
+  return m;
+}
+// 표면을 따라가는 튜브 (크롬 라인, 그릴 프레임)
+function tubeOn(pr, pts2, off, r, mat, closed = false) {
+  const pts = pts2.map(([z, y]) => pr.at(z, y, off)).filter(Boolean);
+  if (pts.length < 3) return null;
+  const m = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, closed), pts.length * 6, r, 8, closed), mat);
+  m.castShadow = true;
+  return m;
+}
+const densify2 = (pts, step = 0.03, closed = true) => {
+  const out = [], n = closed ? pts.length : pts.length - 1;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length], k = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
+    for (let j = 0; j < k; j++) out.push([a[0] + ((b[0] - a[0]) * j) / k, a[1] + ((b[1] - a[1]) * j) / k]);
+  }
+  if (!closed) out.push(pts[pts.length - 1]);
+  return out;
+};
+// 다이아몬드 링 (정면 = +Z) → InstancedMesh로 격자 메쉬
+function diamondGeo(d, fw, depth) {
+  const sh = new THREE.Shape([[0, d], [d, 0], [0, -d], [-d, 0]].map(([x, y]) => new THREE.Vector2(x, y)));
+  const k = (d - fw) / d;
+  sh.holes.push(new THREE.Path([[0, d * k], [-d * k, 0], [0, -d * k], [d * k, 0]].map(([x, y]) => new THREE.Vector2(x, y))));
+  const g = new THREE.ExtrudeGeometry(sh, { depth, bevelEnabled: false });
+  g.translate(0, 0, -depth);
+  return g;
+}
+function lattice(pr, poly, cell, off, fw, depth, mat, parity) {
+  const d = cell / 2, list = [];
+  const zs = poly.map((p) => p[0]), ys = poly.map((p) => p[1]);
+  for (let i = Math.floor(Math.min(...zs) / d) - 1; i <= Math.ceil(Math.max(...zs) / d) + 1; i++)
+    for (let j = Math.floor(Math.min(...ys) / d) - 1; j <= Math.ceil(Math.max(...ys) / d) + 1; j++) {
+      if (((i + j) % 2 + 2) % 2 !== parity) continue;
+      const z = i * d, y = j * d;
+      if (![[z, y + d], [z + d, y], [z, y - d], [z - d, y]].every(([a, b]) => inPoly(a, b, poly))) continue;
+      const p = pr.at(z, y, off);
+      if (p) list.push(p);
+    }
+  const im = new THREE.InstancedMesh(diamondGeo(d, fw, depth), mat, list.length);
+  const q = new THREE.Quaternion().setFromUnitVectors(Z, new THREE.Vector3(pr.out, 0, 0));
+  const mtx = new THREE.Matrix4(), one = new THREE.Vector3(1, 1, 1);
+  list.forEach((p, k) => im.setMatrixAt(k, mtx.compose(p, q, one)));
+  im.castShadow = true;
+  return im;
+}
+// 오리지널 배지: 크롬 링 + 에나멜 + 코퍼 패싯 젬 (정면 = +Z)
+function originalBadge(r = 0.045) {
+  const g = new THREE.Group();
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(r, r * 0.14, 16, 64), chromeMat);
+  const disc = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.9, r * 0.9, 0.006, 48),
+    new THREE.MeshPhysicalMaterial({ color: 0x0a0f18, roughness: 0.15, clearcoat: 1, metalness: 0.2 }));
+  disc.rotation.x = Math.PI / 2;
+  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(r * 0.55, 0),
+    new THREE.MeshStandardMaterial({ color: 0xc8874f, metalness: 1, roughness: 0.18, flatShading: true }));
+  gem.scale.set(1, 1, 0.32); gem.position.z = 0.006; gem.rotation.z = Math.PI / 4;
+  const inner = new THREE.Mesh(new THREE.TorusGeometry(r * 0.72, r * 0.035, 8, 64), copperTrim);
+  inner.position.z = 0.004;
+  g.add(ring, disc, inner, gem);
+  g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+  return g;
+}
+function plateTexture(text) {
+  const c = document.createElement('canvas'); c.width = 1040; c.height = 220;
+  const x = c.getContext('2d');
+  x.fillStyle = '#f4f4f2'; x.fillRect(0, 0, 1040, 220);
+  x.strokeStyle = '#111'; x.lineWidth = 10; x.strokeRect(10, 10, 1020, 200);
+  x.fillStyle = '#111'; x.font = '700 150px "Malgun Gothic", "Apple SD Gothic Neo", sans-serif';
+  x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText(text, 520, 118);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  return t;
+}
+const roundRect2 = (z0, z1, y0, y1, r = 0.02) => roundRect(z0, z1, y0, y1, r, r);
+
+function buildFrontRear(group) {
+  const body = group.children.find((o) => o.isMesh && baseName(o.material.name) === 'CarPaint');
+  if (!body) return;
+  const F = makeProbe(body, true), R = makeProbe(body, false);
+  const darkGloss = new THREE.MeshStandardMaterial({ name: 'Piano_Black', color: 0x040506, roughness: 0.12, metalness: 0.5, side: THREE.DoubleSide });
+  const meshDark = new THREE.MeshStandardMaterial({ name: 'Grille_Mesh', color: 0x2a2d31, metalness: 1, roughness: 0.25 });
+  const meshChrome = new THREE.MeshStandardMaterial({ name: 'Grille_MeshChrome', color: 0x8d9196, metalness: 1, roughness: 0.14 });
+  const smoked = new THREE.MeshStandardMaterial({ name: 'Lamp_Housing', color: 0x0a0c0f, metalness: 0.7, roughness: 0.15, side: THREE.DoubleSide });
+  const redSmoke = new THREE.MeshStandardMaterial({ name: 'Taillamp_Housing', color: 0x1c0405, metalness: 0.4, roughness: 0.12, side: THREE.DoubleSide });
+  const matte = new THREE.MeshStandardMaterial({ name: 'Diffuser', color: 0x0e0f11, roughness: 0.7, side: THREE.DoubleSide });
+  const plateMat = new THREE.MeshStandardMaterial({ map: plateTexture('12가 3456'), roughness: 0.45 });
+  const add = (m) => { if (m) group.add(m); return m; };
+
+  /* ---------------- 앞 ---------------- */
+  // 크레스트 그릴: 블랙 백플레이트 + 2겹 다이아몬드 메쉬(서로 반 칸 어긋남) + 크롬 테두리
+  const half = [[0, 0.70], [0.30, 0.70], [0.345, 0.662], [0.322, 0.44], [0.17, 0.25], [0, 0.212]];
+  const grille = half.concat(half.slice(1, -1).reverse().map(([z, y]) => [-z, y]));
+  add(conformPatch(F, grille, 0.003, darkGloss, 0.025));
+  add(lattice(F, grille, 0.05, 0.012, 0.005, 0.007, meshDark, 1));
+  add(lattice(F, grille, 0.05, 0.022, 0.0065, 0.008, meshChrome, 0));
+  add(tubeOn(F, densify2(grille, 0.025), 0.02, 0.011, chromeMat, true));
+
+  // 헤드램프 하우징 + 프로젝터 렌즈 (두 줄 LED 사이)
+  const lensMat = new THREE.MeshPhysicalMaterial({ color: 0xdfe8f2, roughness: 0.02, transparent: true, opacity: 0.7, clearcoat: 1, emissive: 0x9fb8d8, emissiveIntensity: 0.25 });
+  for (const sg of [-1, 1]) {
+    const zA = sg * 0.385, zB = sg * 0.785;
+    add(conformPatch(F, roundRect2(Math.min(zA, zB), Math.max(zA, zB), 0.625, 0.748, 0.025), 0.004, smoked, 0.02));
+    for (const zz of [0.47, 0.585]) {
+      const lens = new THREE.Group();
+      const bez = new THREE.Mesh(new THREE.TorusGeometry(0.019, 0.004, 10, 32), chromeMat);
+      const glass = new THREE.Mesh(new THREE.SphereGeometry(0.016, 24, 16), lensMat); glass.scale.z = 0.45;
+      lens.add(bez, glass);
+      add(stick(lens, F, sg * zz, 0.686, 0.009));
+    }
+  }
+  // 범퍼 사이드 인테이크 (블랙 + 작은 다이아몬드 메쉬) + 크롬 하단 라인
+  for (const sg of [-1, 1]) {
+    const poly = [[0.47, 0.22], [0.78, 0.22], [0.78, 0.35], [0.53, 0.40]].map(([z, y]) => [sg * z, y]);
+    if (sg < 0) poly.reverse();
+    add(conformPatch(F, poly, 0.003, darkGloss, 0.02));
+    add(lattice(F, poly, 0.036, 0.010, 0.004, 0.006, meshDark, 0));
+    add(tubeOn(F, densify2([[sg * 0.47, 0.212], [sg * 0.78, 0.212]], 0.03, false), 0.008, 0.005, chromeMat));
+  }
+  add(tubeOn(F, densify2([[-0.62, 0.185], [0.62, 0.185]], 0.04, false), 0.01, 0.006, chromeMat));   // 하단 립 라인
+  // 앞 번호판 (가로형 520×110mm)
+  add(mountPlate(F, 0, 0.31, 0.52, 0.11, 0.036, plateMat, darkGloss));   // 그릴 메쉬(최대 3cm) 앞에 브래킷으로
+  // 후드 앞 배지 (오리지널)
+  add(stick(originalBadge(0.042), F, 0, 0.775, 0.012));
+  // 전방 주차 센서
+  for (const zz of [-0.62, -0.42, 0.42, 0.62]) {
+    const sen = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.006, 20), body.material);
+    sen.rotation.x = Math.PI / 2;
+    const gs = new THREE.Group(); gs.add(sen);
+    add(stick(gs, F, zz, 0.44, 0.002));
+  }
+
+  /* ---------------- 뒤 ---------------- */
+  // 테일램프 하우징 (두 줄 LED 뒤)
+  for (const sg of [-1, 1]) {
+    const zA = sg * 0.285, zB = sg * 0.73;
+    add(conformPatch(R, roundRect2(Math.min(zA, zB), Math.max(zA, zB), 0.868, 0.985, 0.02), 0.004, redSmoke, 0.02));
+  }
+  // 트렁크 크롬 가니시 + 오리지널 배지
+  add(tubeOn(R, densify2([[-0.27, 0.928], [0.27, 0.928]], 0.03, false), 0.006, 0.0045, chromeMat));
+  add(stick(originalBadge(0.04), R, 0, 0.845, 0.01));
+  // 번호판 리세스 + 번호판 + 번호판등 + 후방 카메라
+  add(mountPlate(R, 0, 0.66, 0.52, 0.11, 0.006, plateMat, darkGloss));
+  for (const zz of [-0.18, 0.18]) {
+    const pl = rbox(0.04, 0.008, 0.01, new THREE.MeshStandardMaterial({ color: 0x111111, emissive: 0xffffff, emissiveIntensity: 0.6 }), 0.003);
+    add(stick(pl, R, zz, 0.728, 0.006));
+  }
+  const cam = new THREE.Group();
+  const camBody = rbox(0.035, 0.022, 0.012, darkGloss, 0.006);
+  const camLens = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.006, 16), lensMat);
+  camLens.rotation.x = Math.PI / 2; camLens.position.z = 0.007;
+  cam.add(camBody, camLens);
+  add(stick(cam, R, 0, 0.752, 0.008));
+  // 디퓨저 + 핀 + 사다리꼴 머플러 팁
+  add(conformPatch(R, roundRect2(-0.70, 0.70, 0.29, 0.395, 0.03), 0.004, matte, 0.02));   // 범퍼 하단 경사면
+  for (const zz of [-0.30, -0.18, -0.06, 0.06, 0.18, 0.30]) add(stick(rbox(0.008, 0.08, 0.04, matte, 0.003), R, zz, 0.335, 0.022));
+  for (const sg of [-1, 1]) {
+    const w = 0.22, h = 0.065, k = 0.025;
+    const outer = new THREE.Shape([[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2 - k, h / 2], [-w / 2 + k, h / 2]].map(([x, y]) => new THREE.Vector2(x, y)));
+    const t = 0.009;
+    outer.holes.push(new THREE.Path([[-w / 2 + t, -h / 2 + t], [-w / 2 + k + t * 0.6, h / 2 - t], [w / 2 - k - t * 0.6, h / 2 - t], [w / 2 - t, -h / 2 + t]].map(([x, y]) => new THREE.Vector2(x, y))));
+    const tip = new THREE.Group();
+    const frame = new THREE.Mesh(new THREE.ExtrudeGeometry(outer, { depth: 0.035, bevelEnabled: true, bevelSize: 0.002, bevelThickness: 0.002, bevelSegments: 2 }), chromeMat);
+    frame.position.z = -0.03;
+    const inside = rbox(w - 0.02, h - 0.02, 0.01, new THREE.MeshStandardMaterial({ color: 0x020202, roughness: 0.9 }), 0.004);
+    inside.position.z = -0.02;
+    tip.add(frame, inside);
+    add(stick(tip, R, sg * 0.52, 0.362, 0.006));
+  }
+  // 리어 리플렉터 + 후방 주차 센서
+  for (const sg of [-1, 1]) {
+    add(stick(rbox(0.13, 0.02, 0.008, new THREE.MeshStandardMaterial({ color: 0x5a0505, emissive: 0xff1a10, emissiveIntensity: 0.25, roughness: 0.2 }), 0.004), R, sg * 0.62, 0.445, 0.004));
+  }
+  for (const zz of [-0.44, -0.18, 0.18, 0.44]) {
+    const sen = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.006, 20), body.material);
+    sen.rotation.x = Math.PI / 2;
+    const gs = new THREE.Group(); gs.add(sen);
+    add(stick(gs, R, zz, 0.46, 0.002));
+  }
 }
 
 // 문을 열었을 때 보이는 실내 (반대편 차체 안쪽이 비치지 않도록 안쪽 면만 그리는 캐빈 쉘 + 시트·대시보드)
@@ -18607,25 +19071,111 @@ function buildCabin() {
   shellGeo.computeVertexNormals();
   cabin.add(new THREE.Mesh(shellGeo, new THREE.MeshStandardMaterial({ name: 'Interior_Headliner', color: 0x24262a, roughness: 0.95, side: THREE.BackSide })));
 
-  const box = (w, h, d, x, y, z, mat, rz = 0) => {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-    m.position.set(x, y, z); m.rotation.z = rz; m.castShadow = true; cabin.add(m); return m;
-  };
-  box(2.3, 0.03, 1.42, 0.0, 0.30, 0, trimDark);                       // 바닥
-  for (const z of [-0.37, 0.37]) {                                     // 앞좌석 (운전석 = -Z, 좌측)
-    box(0.52, 0.12, 0.50, 0.12, 0.50, z, leather);                     // 쿠션
-    box(0.12, 0.62, 0.48, -0.16, 0.86, z, leather, -0.18);             // 등받이
-    box(0.08, 0.16, 0.26, -0.24, 1.24, z, leather, -0.18);             // 헤드레스트
+  const put = (m, x, y, z, rz = 0, parent = cabin) => { m.position.set(x, y, z); m.rotation.z = rz; parent.add(m); return m; };
+
+  // 바닥 + 플로어 매트
+  put(rbox(2.2, 0.03, 1.40, trimDark, 0.01), -0.02, 0.30, 0);
+  for (const [x, z, w] of [[0.62, -0.37, 0.42], [0.62, 0.37, 0.42], [-0.42, -0.37, 0.36], [-0.42, 0.37, 0.36]])
+    put(rbox(w, 0.008, 0.40, new THREE.MeshStandardMaterial({ color: 0x1f1f21, roughness: 1 }), 0.004), x, 0.318, z);
+
+  // ── 앞좌석 (운전석 = -Z, 좌측): 쿠션·볼스터·등받이·헤드레스트·스티치
+  function seat(x, z) {
+    const g = new THREE.Group(); g.position.set(x, 0, z); cabin.add(g);
+    put(rbox(0.30, 0.16, 0.44, trimDark, 0.02), 0.02, 0.40, 0, 0, g);                 // 시트 레일/베이스
+    put(rbox(0.50, 0.10, 0.46, seatLeather, 0.04), 0, 0.53, 0, 0, g);                 // 쿠션
+    for (const s of [-1, 1]) put(rbox(0.46, 0.07, 0.07, seatLeather, 0.03), 0, 0.585, s * 0.205, 0, g);
+    for (let i = 0; i < 3; i++) put(rbox(0.004, 0.004, 0.30, stitchMat, 0.001), 0.10 - i * 0.1, 0.582, 0, 0, g);
+    const back = new THREE.Group(); back.position.set(-0.22, 0.57, 0); back.rotation.z = 0.2; g.add(back);
+    put(rbox(0.11, 0.62, 0.46, seatLeather, 0.04), 0, 0.31, 0, 0, back);
+    for (const s of [-1, 1]) put(rbox(0.13, 0.52, 0.07, seatLeather, 0.03), 0.015, 0.28, s * 0.205, 0, back);
+    for (let i = 0; i < 4; i++) put(rbox(0.004, 0.004, 0.28, stitchMat, 0.001), 0.057, 0.16 + i * 0.1, 0, 0, back);  // 퀼팅 라인
+    put(rbox(0.012, 0.30, 0.012, copperTrim, 0.004), -0.056, 0.36, 0, 0, back);       // 등판 코퍼 라인
+    put(rbox(0.09, 0.17, 0.27, seatLeather, 0.04), -0.01, 0.73, 0, 0, back);          // 헤드레스트
+    for (const s of [-1, 1]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.08, 8), chromeMat);
+      put(post, -0.01, 0.63, s * 0.07, 0, back);
+    }
   }
-  box(0.46, 0.12, 1.30, -0.76, 0.52, 0, leather);                      // 뒷좌석 쿠션
-  box(0.12, 0.58, 1.30, -1.08, 0.86, 0, leather, -0.22);               // 뒷좌석 등받이
-  box(0.30, 0.30, 1.40, 0.92, 0.88, 0, trimDark);                      // 대시보드
-  box(0.02, 0.012, 1.30, 0.765, 0.92, 0, copperTrim);                  // 코퍼 가니시 라인
-  box(0.03, 0.12, 0.62, 0.80, 1.06, -0.12, new THREE.MeshStandardMaterial({ color: 0x05070a, roughness: 0.15, metalness: 0.4 })); // 와이드 디스플레이
-  box(0.62, 0.16, 0.20, 0.30, 0.50, 0, trimDark);                      // 센터 콘솔
-  const wheel = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.018, 12, 40), trimDark);
-  wheel.position.set(0.66, 0.98, -0.37); wheel.rotation.y = Math.PI / 2; wheel.rotation.x = 0.35;
-  cabin.add(wheel);
+  seat(0.10, -0.37); seat(0.10, 0.37);
+
+  // ── 뒷좌석: 벤치 + 3인 헤드레스트 + 센터 암레스트
+  put(rbox(0.46, 0.12, 1.30, seatLeather, 0.045), -0.74, 0.52, 0);
+  for (let i = 0; i < 4; i++) put(rbox(0.004, 0.004, 1.10, stitchMat, 0.001), -0.60 - i * 0.09, 0.582, 0);
+  const rb = new THREE.Group(); rb.position.set(-0.97, 0.58, 0); rb.rotation.z = 0.24; cabin.add(rb);
+  put(rbox(0.11, 0.56, 1.30, seatLeather, 0.045), 0, 0.28, 0, 0, rb);
+  for (const z of [-0.45, 0, 0.45]) put(rbox(0.08, 0.14, 0.24, seatLeather, 0.035), 0.0, 0.64, z, 0, rb);
+  put(rbox(0.06, 0.30, 0.26, leather, 0.02), 0.07, 0.24, 0, 0, rb);                   // 센터 암레스트(접힘)
+
+  // ── 대시보드
+  put(rbox(0.34, 0.20, 1.42, trimDark, 0.04), 0.94, 0.90, 0);
+  put(rbox(0.32, 0.045, 1.40, leather, 0.02), 0.95, 1.015, 0);                         // 상단 가죽 패드
+  put(rbox(0.016, 0.036, 1.34, woodMat, 0.006), 0.772, 0.925, 0);                       // 우드 가니시
+  put(rbox(0.012, 0.005, 1.34, copperTrim, 0.002), 0.770, 0.902, 0);                   // 코퍼 라인
+  put(rbox(0.012, 0.022, 1.20, new THREE.MeshStandardMaterial({ color: 0x050505, roughness: 0.6 }), 0.006), 0.772, 0.962, 0);  // 슬림 에어벤트
+  put(rbox(0.006, 0.004, 1.20, chromeMat, 0.002), 0.766, 0.975, 0);
+  // 하단 무드 조명 라인
+  put(rbox(0.006, 0.004, 1.30, new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xd88a4a, emissiveIntensity: 0.9 }), 0.002), 0.78, 0.81, 0);
+
+  // 와이드 디스플레이 (계기판 + 내비게이션, 캔버스로 그린 화면)
+  const scr = document.createElement('canvas'); scr.width = 1024; scr.height = 160;
+  const c = scr.getContext('2d');
+  const bg = c.createLinearGradient(0, 0, 1024, 0); bg.addColorStop(0, '#0b0f15'); bg.addColorStop(1, '#101722');
+  c.fillStyle = bg; c.fillRect(0, 0, 1024, 160);
+  c.strokeStyle = '#c8955e'; c.lineWidth = 5;
+  for (const cxg of [80, 330]) { c.beginPath(); c.arc(cxg, 80, 58, Math.PI * 0.75, Math.PI * 2.25); c.stroke(); }
+  c.fillStyle = '#e8e4dc'; c.font = '600 34px sans-serif'; c.textAlign = 'center'; c.fillText('0', 80, 92); c.fillText('D', 330, 92);
+  c.font = '14px sans-serif'; c.fillStyle = '#8b93a0'; c.fillText('km/h', 80, 116); c.fillText('READY', 330, 116);
+  c.fillStyle = '#16212e'; c.fillRect(440, 14, 570, 132);                               // 내비 맵
+  c.strokeStyle = '#2b3a4d'; c.lineWidth = 3;
+  for (let i = 0; i < 9; i++) { c.beginPath(); c.moveTo(440 + i * 70, 14); c.lineTo(470 + i * 60, 146); c.stroke(); }
+  c.strokeStyle = '#4a9ce8'; c.lineWidth = 6; c.beginPath(); c.moveTo(520, 140); c.bezierCurveTo(620, 90, 760, 120, 960, 30); c.stroke();
+  c.fillStyle = '#e8e4dc'; c.font = '600 18px sans-serif'; c.textAlign = 'left'; c.fillText('12:00', 456, 40);
+  const scrTex = new THREE.CanvasTexture(scr); scrTex.colorSpace = THREE.SRGBColorSpace;
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.86, 0.135),
+    new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffffff, emissiveMap: scrTex, emissiveIntensity: 0.85, roughness: 0.2 }));
+  const scrG = new THREE.Group(); scrG.position.set(0.80, 1.085, -0.12); scrG.rotation.z = -0.10; cabin.add(scrG);
+  screen.rotation.y = -Math.PI / 2; screen.position.x = -0.011; scrG.add(screen);
+  put(rbox(0.02, 0.15, 0.88, new THREE.MeshStandardMaterial({ color: 0x0a0a0b, roughness: 0.25, metalness: 0.4 }), 0.008), 0, 0, 0, 0, scrG);
+
+  // ── 스티어링 휠 (투 스포크, 레이크 각)
+  const sw = new THREE.Group(); sw.position.set(0.64, 0.98, -0.37); sw.rotation.z = -0.38; cabin.add(sw);
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.175, 0.017, 14, 56), leather);
+  rim.rotation.y = Math.PI / 2; sw.add(rim);
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.06, 0.045, 32), trimDark);
+  hub.rotation.z = Math.PI / 2; sw.add(hub);
+  const hubRing = new THREE.Mesh(new THREE.TorusGeometry(0.042, 0.004, 8, 40), copperTrim);
+  hubRing.rotation.y = Math.PI / 2; hubRing.position.x = -0.024; sw.add(hubRing);
+  for (const s of [-1, 1]) put(rbox(0.02, 0.03, 0.12, chromeMat, 0.008), -0.005, -0.01, s * 0.11, 0, sw);
+  put(rbox(0.02, 0.07, 0.025, trimDark, 0.008), -0.005, -0.10, 0, 0, sw);
+  const column = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 0.24, 16), trimDark);
+  column.rotation.z = Math.PI / 2 - 0.38; column.position.set(0.76, 0.935, -0.37); cabin.add(column);
+  // 페달
+  for (const [z, w] of [[-0.44, 0.05], [-0.33, 0.09]]) put(rbox(0.012, 0.10, w, chromeMat, 0.005), 0.86, 0.40, z, -0.5);
+
+  // ── 센터 콘솔: 크리스털 스피어 변속기, 로터리 다이얼, 컵홀더, 암레스트
+  put(rbox(0.72, 0.22, 0.22, trimDark, 0.03), 0.34, 0.45, 0);
+  put(rbox(0.66, 0.022, 0.20, leather, 0.01), 0.34, 0.572, 0);
+  put(rbox(0.60, 0.006, 0.006, copperTrim, 0.002), 0.34, 0.585, -0.1);
+  put(rbox(0.60, 0.006, 0.006, copperTrim, 0.002), 0.34, 0.585, 0.1);
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.045, 0.016, 32), copperTrim); put(base, 0.50, 0.59, 0);
+  const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.03, 32, 24), new THREE.MeshPhysicalMaterial({
+    name: 'Crystal_Sphere', color: 0xe9f1f7, roughness: 0.02, metalness: 0, transparent: true, opacity: 0.55, clearcoat: 1, emissive: 0x2a4a66, emissiveIntensity: 0.4 }));
+  put(sphere, 0.50, 0.625, 0);
+  const dial = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.025, 32), chromeMat); put(dial, 0.36, 0.595, 0);
+  for (const z of [-0.05, 0.05]) {
+    const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.01, 24), new THREE.MeshStandardMaterial({ color: 0x050506, roughness: 0.9 }));
+    put(cup, 0.20, 0.585, z);
+  }
+  put(rbox(0.30, 0.07, 0.20, leather, 0.03), -0.06, 0.60, 0);                                  // 콘솔 암레스트
+  put(rbox(0.012, 0.07, 0.12, new THREE.MeshStandardMaterial({ color: 0x050505, roughness: 0.6 }), 0.005), -0.215, 0.48, 0); // 뒷좌석 송풍구
+
+  // ── 룸미러
+  put(rbox(0.012, 0.012, 0.012, trimDark, 0.004), 0.60, 1.30, 0);
+  put(rbox(0.02, 0.065, 0.24, trimDark, 0.012), 0.585, 1.26, 0);
+
+  // 실내 조명 (문을 열었을 때 디테일이 보이도록)
+  const dome = new THREE.PointLight(0xffe1c2, 0.9, 2.4, 2);
+  dome.position.set(-0.1, 1.18, 0); cabin.add(dome);
   return cabin;
 }
 
