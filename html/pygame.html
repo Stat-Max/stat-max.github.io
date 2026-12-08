@@ -1,0 +1,2178 @@
+<html><head><meta charset="utf-8"></head><script src="https://pygame-web.github.io/cdn/0.9.3/pythons.js" data-os="vtx,fs,gui" type=module id="__main__" async defer>#<!--
+PYGBAG_FS=1
+# fmt: off
+__import__('os').chdir(__import__('tempfile').gettempdir())
+def fs_decode(fsname, o248):
+    from pathlib import Path
+    filename = Path.cwd() / fsname
+    if not filename.is_file():
+        filename.parent.mkdir(parents=True, exist_ok=True)
+        with open(fsname,"wb") as fs:
+            for input in o248.split("\n"):
+                if not input: continue
+                fs.write(bytes([ord(c) - 248 for c in input]))
+
+# fmt:on
+del fs_decode, PYGBAG_FS
+"""
+=====================================================================
+  ZOMBIE SURVIVAL : LAST DAY
+  - 2D 탑다운 좀비 서바이벌 슈터 (Python + Pygame / pygbag 웹 빌드 호환)
+  - 해상도 1280 x 720, 60 FPS
+  - 외부 이미지/사운드 파일 없이 모든 그래픽을 코드(도형)로 직접 그립니다.
+
+  클래스 구성
+    Assets      : 폰트, 텍스트 캐시, 발광(glow) 이미지 캐시
+    Storage     : 최고 기록 저장 (데스크톱 = JSON 파일, 웹 = localStorage)
+    SpatialGrid : 충돌 판정 최적화용 공간 분할 격자
+    Particle / FloatingText : 파티클과 떠오르는 텍스트 효과
+    CityMap     : 버려진 도시 배경과 장애물(건물, 자동차, 바리케이드) 생성
+    Player      : 플레이어 (이동, 조준, 사격, 재장전, 체력, 성장)
+    Zombie      : 좀비 (일반 / 빠른 / 강력한 / 보스)
+    Bullet      : 총알
+    Item        : 아이템 (회복 키트 / 탄약 상자 / 속사 강화)
+    Button      : UI 버튼
+    Game        : 게임 전체 상태 관리 (메뉴, 플레이, 일시정지, 레벨업, 게임오버)
+
+  웹(pygbag) 호환 규칙
+    * 메인 루프는 async 함수이며 매 프레임 await asyncio.sleep(0) 으로 브라우저에 제어권 반환
+    * 파일 마지막 줄은 최상위의 asyncio.run(main())
+    * 웹에서는 sys.exit()/pygame.quit() 을 호출하지 않음
+    * 기본 폰트(pygame.font.Font(None, ...))만 사용 → 웹에서도 폰트 파일 불필요
+=====================================================================
+"""
+import asyncio
+import json
+import math
+import os
+import random
+import sys
+
+import pygame
+
+# ---------------------------------------------------------------------
+# 기본 설정
+# ---------------------------------------------------------------------
+IS_WEB = sys.platform == "emscripten"      # pygbag(WebAssembly) 환경 여부
+SCREEN_W, SCREEN_H = 1280, 720
+FPS = 60
+GAME_TITLE = "ZOMBIE SURVIVAL : LAST DAY"
+
+# 성능/메모리 상한 (메모리 누수 및 프레임 저하 방지)
+MAX_PARTICLES = 650
+MAX_FLOAT_TEXTS = 50
+MAX_ALIVE_ZOMBIES = 42
+TEXT_CACHE_LIMIT = 400
+
+# 색상 팔레트 (어두운 아포칼립스 톤)
+C_BLACK = (0, 0, 0)
+C_WHITE = (240, 240, 235)
+C_ASPHALT = (36, 38, 42)
+C_SIDEWALK = (62, 63, 66)
+C_BLOOD = (150, 18, 22)
+C_BLOOD_DARK = (88, 10, 14)
+C_TOXIC = (130, 255, 90)
+C_AMBER = (255, 186, 64)
+C_RED = (230, 52, 52)
+C_CYAN = (90, 220, 255)
+C_PANEL = (14, 16, 20)
+C_MUTED = (150, 156, 165)
+
+
+# ---------------------------------------------------------------------
+# 수학 / 충돌 보조 함수
+# ---------------------------------------------------------------------
+def clamp(v, lo, hi):
+    """v 를 [lo, hi] 범위로 제한한다."""
+    return lo if v < lo else hi if v > hi else v
+
+
+def lerp(a, b, t):
+    """a 와 b 사이를 t 비율로 선형 보간한다."""
+    return a + (b - a) * t
+
+
+def lerp_color(c1, c2, t):
+    """두 색상을 t 비율로 섞는다."""
+    t = clamp(t, 0.0, 1.0)
+    return (int(c1[0] + (c2[0] - c1[0]) * t),
+            int(c1[1] + (c2[1] - c1[1]) * t),
+            int(c1[2] + (c2[2] - c1[2]) * t))
+
+
+def rotate(x, y, ang):
+    """(x, y) 벡터를 ang 라디안만큼 회전한다."""
+    c, s = math.cos(ang), math.sin(ang)
+    return x * c - y * s, x * s + y * c
+
+
+def rot_poly(points, ang, ox, oy):
+    """로컬 좌표 다각형을 회전 후 (ox, oy)로 이동한 점 목록을 반환한다."""
+    c, s = math.cos(ang), math.sin(ang)
+    return [(ox + px * c - py * s, oy + px * s + py * c) for px, py in points]
+
+
+def resolve_circle_rect(x, y, r, rect):
+    """원(x, y, r)이 사각형과 겹치면 밖으로 밀어낸 좌표와 충돌 여부를 반환한다."""
+    nx = clamp(x, rect.left, rect.right)
+    ny = clamp(y, rect.top, rect.bottom)
+    dx, dy = x - nx, y - ny
+    d2 = dx * dx + dy * dy
+    if d2 >= r * r:
+        return x, y, False
+    if d2 > 1e-6:
+        d = math.sqrt(d2)
+        push = r - d
+        return x + dx / d * push, y + dy / d * push, True
+    # 원의 중심이 사각형 내부에 있는 경우 → 가장 얕은 방향으로 밀어낸다
+    left, right = x - rect.left, rect.right - x
+    top, bottom = y - rect.top, rect.bottom - y
+    m = min(left, right, top, bottom)
+    if m == left:
+        return rect.left - r, y, True
+    if m == right:
+        return rect.right + r, y, True
+    if m == top:
+        return x, rect.top - r, True
+    return x, rect.bottom + r, True
+
+
+def fmt_time(seconds):
+    """초를 mm:ss 문자열로 변환한다."""
+    s = int(seconds)
+    return "%02d:%02d" % (s // 60, s % 60)
+
+
+# ---------------------------------------------------------------------
+# 리소스 관리 (폰트 / 텍스트 캐시 / 발광 이미지)
+# ---------------------------------------------------------------------
+class Assets:
+    """폰트와 자주 쓰는 렌더링 결과를 캐싱해 매 프레임 생성 비용을 줄인다."""
+    fonts = {}
+    text_cache = {}
+    glow_cache = {}
+
+    @classmethod
+    def font(cls, size):
+        f = cls.fonts.get(size)
+        if f is None:
+            f = pygame.font.Font(None, size)   # 기본 폰트: 웹에서도 동작
+            cls.fonts[size] = f
+        return f
+
+    @classmethod
+    def text(cls, text, size, color):
+        key = (text, size, color)
+        surf = cls.text_cache.get(key)
+        if surf is None:
+            # 캐시가 너무 커지면 비워서 메모리 증가를 막는다
+            if len(cls.text_cache) > TEXT_CACHE_LIMIT:
+                cls.text_cache.clear()
+            surf = cls.font(size).render(str(text), True, color)
+            cls.text_cache[key] = surf
+        return surf
+
+    @classmethod
+    def glow(cls, radius, color):
+        """가산(ADD) 블렌딩용 원형 그라데이션 이미지."""
+        key = (radius, color)
+        surf = cls.glow_cache.get(key)
+        if surf is None:
+            surf = pygame.Surface((radius * 2, radius * 2))
+            surf.fill((0, 0, 0))
+            steps = 12
+            for i in range(steps):
+                t = i / steps
+                rr = int(radius * (1 - t))
+                k = (t ** 1.6) * 0.9
+                col = (int(color[0] * k), int(color[1] * k), int(color[2] * k))
+                pygame.draw.circle(surf, col, (radius, radius), max(1, rr))
+            cls.glow_cache[key] = surf
+        return surf
+
+
+def draw_text(surf, text, size, color, pos, anchor="topleft", shadow=True, alpha=None):
+    """그림자 포함 텍스트를 anchor 기준으로 그린다. 그린 영역 Rect 반환."""
+    img = Assets.text(text, size, color)
+    rect = img.get_rect(**{anchor: (int(pos[0]), int(pos[1]))})
+    if alpha is not None:
+        img = img.copy()
+        img.set_alpha(int(clamp(alpha, 0, 255)))
+    if shadow:
+        sh = Assets.text(text, size, (0, 0, 0))
+        if alpha is not None:
+            sh = sh.copy()
+            sh.set_alpha(int(clamp(alpha, 0, 255) * 0.7))
+        surf.blit(sh, (rect.x + 2, rect.y + 2))
+    surf.blit(img, rect)
+    return rect
+
+
+def make_vignette(color, strength, power=2.2, inner=0.45):
+    """화면 가장자리를 어둡게(또는 붉게) 만드는 비네트 이미지 생성."""
+    sw, sh = 160, 90
+    small = pygame.Surface((sw, sh), pygame.SRCALPHA)
+    for y in range(sh):
+        for x in range(sw):
+            dx = (x - sw / 2) / (sw / 2)
+            dy = (y - sh / 2) / (sh / 2)
+            d = math.sqrt(dx * dx + dy * dy) / 1.414
+            t = clamp((d - inner) / (1 - inner), 0, 1) ** power
+            small.set_at((x, y), (color[0], color[1], color[2], int(255 * strength * t)))
+    return pygame.transform.smoothscale(small, (SCREEN_W, SCREEN_H))
+
+
+# ---------------------------------------------------------------------
+# 최고 기록 저장 (데스크톱: 파일 / 웹: 브라우저 localStorage)
+# ---------------------------------------------------------------------
+class Storage:
+    KEY = "zombie_survival_last_day_best"
+    FILE = "best_score.json"
+
+    @classmethod
+    def _path(cls):
+        try:
+            base = os.path.dirname(os.path.abspath(__file__))
+        except Exception:
+            base = os.getcwd()
+        return os.path.join(base, cls.FILE)
+
+    @classmethod
+    def load(cls):
+        """최고 기록 딕셔너리를 읽는다. 실패하면 기본값."""
+        default = {"score": 0, "wave": 0, "kills": 0, "time": 0}
+        try:
+            if IS_WEB:
+                import platform as webplatform  # pygbag 전용: 브라우저 window 접근
+                raw = webplatform.window.localStorage.getItem(cls.KEY)
+                if raw is None or str(raw) in ("null", "undefined", ""):
+                    return default
+                data = json.loads(str(raw))
+            else:
+                path = cls._path()
+                if not os.path.isfile(path):
+                    return default
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            default.update({k: data.get(k, v) for k, v in default.items()})
+        except Exception:
+            pass
+        return default
+
+    @classmethod
+    def save(cls, record):
+        try:
+            raw = json.dumps(record)
+            if IS_WEB:
+                import platform as webplatform
+                webplatform.window.localStorage.setItem(cls.KEY, raw)
+            else:
+                with open(cls._path(), "w", encoding="utf-8") as f:
+                    f.write(raw)
+        except Exception:
+            pass   # 저장 실패는 게임 진행에 영향을 주지 않는다
+
+
+# ---------------------------------------------------------------------
+# 공간 분할 격자 (충돌 판정 최적화)
+# ---------------------------------------------------------------------
+class SpatialGrid:
+    """객체를 셀 단위로 나눠, 주변 셀만 검사해 O(n²) 충돌 검사를 피한다."""
+
+    def __init__(self, cell=64):
+        self.cell = cell
+        self.cells = {}
+
+    def clear(self):
+        self.cells.clear()
+
+    def insert(self, obj):
+        key = (int(obj.x) // self.cell, int(obj.y) // self.cell)
+        bucket = self.cells.get(key)
+        if bucket is None:
+            self.cells[key] = [obj]
+        else:
+            bucket.append(obj)
+
+    def query(self, x, y, radius):
+        """(x, y) 중심 radius 범위가 걸치는 셀의 객체들을 반환한다."""
+        c = self.cell
+        x0, x1 = int(x - radius) // c, int(x + radius) // c
+        y0, y1 = int(y - radius) // c, int(y + radius) // c
+        cells = self.cells
+        for cx in range(x0, x1 + 1):
+            for cy in range(y0, y1 + 1):
+                bucket = cells.get((cx, cy))
+                if bucket:
+                    yield from bucket
+
+
+# ---------------------------------------------------------------------
+# 이펙트: 파티클, 떠오르는 텍스트
+# ---------------------------------------------------------------------
+class Particle:
+    """피, 불꽃, 탄피, 먼지 등을 표현하는 경량 파티클."""
+    __slots__ = ("x", "y", "vx", "vy", "life", "max_life", "color", "size", "drag", "kind")
+
+    def __init__(self, x, y, vx, vy, life, color, size, drag=0.88, kind="dot"):
+        self.x, self.y, self.vx, self.vy = x, y, vx, vy
+        self.life = self.max_life = life
+        self.color, self.size, self.drag, self.kind = color, size, drag, kind
+
+    def update(self, dt):
+        """위치/수명 갱신. 살아 있으면 True."""
+        f = self.drag ** (dt * 60)
+        self.vx *= f
+        self.vy *= f
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+        self.life -= dt
+        return self.life > 0
+
+    def draw(self, surf, ox, oy):
+        t = self.life / self.max_life
+        x, y = self.x + ox, self.y + oy
+        if self.kind == "spark":
+            # 속도 방향으로 늘어진 불꽃
+            pygame.draw.line(surf, self.color, (x, y), (x - self.vx * 0.025, y - self.vy * 0.025),
+                             max(1, int(self.size * t)))
+        elif self.kind == "shell":
+            pygame.draw.rect(surf, self.color, (int(x), int(y), 3, 2))
+        elif self.kind == "ring":
+            r = int(self.size * (1.0 - t) + 4)
+            pygame.draw.circle(surf, self.color, (int(x), int(y)), r, 2)
+        else:
+            r = self.size * (0.35 + 0.65 * t)
+            if r >= 0.8:
+                pygame.draw.circle(surf, self.color, (int(x), int(y)), int(r + 0.5))
+
+
+class FloatingText:
+    """데미지 수치, 아이템 획득 등 위로 떠오르며 사라지는 텍스트."""
+    __slots__ = ("x", "y", "text", "color", "size", "life", "max_life", "vy")
+
+    def __init__(self, x, y, text, color, size=26, life=0.9):
+        self.x, self.y, self.text, self.color, self.size = x, y, text, color, size
+        self.life = self.max_life = life
+        self.vy = -60
+
+    def update(self, dt):
+        self.y += self.vy * dt
+        self.vy *= 0.94 ** (dt * 60)
+        self.life -= dt
+        return self.life > 0
+
+    def draw(self, surf, ox, oy):
+        t = self.life / self.max_life
+        draw_text(surf, self.text, self.size, self.color, (self.x + ox, self.y + oy),
+                  anchor="center", alpha=255 * min(1.0, t * 2.2))
+
+
+# ---------------------------------------------------------------------
+# 도시 맵 (배경 + 장애물)
+# ---------------------------------------------------------------------
+class CityMap:
+    """버려진 도시의 교차로. 배경은 한 번만 그려 캐싱(매 프레임 1회 blit)."""
+
+    ROAD_H = pygame.Rect(0, 300, SCREEN_W, 120)    # 가로 도로
+    ROAD_V = pygame.Rect(580, 0, 120, SCREEN_H)    # 세로 도로
+
+    def __init__(self, seed=7):
+        self.rng = random.Random(seed)
+        self.obstacles = []     # 충돌용 Rect 목록
+        self.base = pygame.Surface((SCREEN_W, SCREEN_H))
+        self._build()
+        self.vignette = make_vignette((0, 0, 0), 0.82, power=1.8, inner=0.38)
+        self.base.blit(self.vignette, (0, 0))
+        self.menu_bg = self.base.copy()
+        dark = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        dark.fill((0, 0, 0, 120))
+        self.menu_bg.blit(dark, (0, 0))
+
+    # ----- 배경 생성 -----
+    def _build(self):
+        g, rng = self.base, self.rng
+        g.fill((44, 46, 44))
+        # 블록(공터/주차장) 바닥 질감
+        for _ in range(5200):
+            x, y = rng.randrange(SCREEN_W), rng.randrange(SCREEN_H)
+            v = rng.randint(34, 58)
+            g.fill((v, v + 2, v), (x, y, rng.randint(1, 3), rng.randint(1, 3)))
+        # 말라 죽은 잔디 패치
+        for _ in range(26):
+            x, y = rng.randrange(SCREEN_W), rng.randrange(SCREEN_H)
+            for _ in range(40):
+                px, py = x + rng.randint(-40, 40), y + rng.randint(-26, 26)
+                col = (rng.randint(48, 70), rng.randint(56, 74), rng.randint(32, 42))
+                pygame.draw.circle(g, col, (px, py), rng.randint(2, 5))
+        # 인도
+        for road in (self.ROAD_H, self.ROAD_V):
+            side = road.inflate(48, 0) if road is self.ROAD_V else road.inflate(0, 48)
+            pygame.draw.rect(g, C_SIDEWALK, side)
+            step = 32
+            if road is self.ROAD_H:
+                for x in range(0, SCREEN_W, step):
+                    pygame.draw.line(g, (52, 53, 56), (x, side.top), (x, road.top))
+                    pygame.draw.line(g, (52, 53, 56), (x, road.bottom), (x, side.bottom))
+            else:
+                for y in range(0, SCREEN_H, step):
+                    pygame.draw.line(g, (52, 53, 56), (side.left, y), (road.left, y))
+                    pygame.draw.line(g, (52, 53, 56), (road.right, y), (side.right, y))
+        # 아스팔트 도로
+        for road in (self.ROAD_H, self.ROAD_V):
+            pygame.draw.rect(g, C_ASPHALT, road)
+        for _ in range(3500):
+            x = rng.randrange(SCREEN_W)
+            y = rng.randrange(SCREEN_H)
+            if self.ROAD_H.collidepoint(x, y) or self.ROAD_V.collidepoint(x, y):
+                v = rng.randint(28, 50)
+                g.fill((v, v, v + 3), (x, y, 2, 2))
+        # 차선 (교차로 내부 제외)
+        inter = self.ROAD_H.clip(self.ROAD_V)
+        cy = self.ROAD_H.centery
+        for x in range(10, SCREEN_W, 60):
+            if not (inter.left - 50 < x < inter.right + 10):
+                pygame.draw.rect(g, (150, 132, 60), (x, cy - 2, 32, 4))
+        cx = self.ROAD_V.centerx
+        for y in range(10, SCREEN_H, 60):
+            if not (inter.top - 50 < y < inter.bottom + 10):
+                pygame.draw.rect(g, (150, 132, 60), (cx - 2, y, 4, 32))
+        # 횡단보도
+        for i in range(7):
+            pygame.draw.rect(g, (120, 120, 116), (inter.left + 8 + i * 16, inter.top - 34, 9, 26))
+            pygame.draw.rect(g, (120, 120, 116), (inter.left + 8 + i * 16, inter.bottom + 8, 9, 26))
+            pygame.draw.rect(g, (120, 120, 116), (inter.left - 34, inter.top + 8 + i * 16, 26, 9))
+            pygame.draw.rect(g, (120, 120, 116), (inter.right + 8, inter.top + 8 + i * 16, 26, 9))
+        # 도로 균열
+        for _ in range(30):
+            x, y = rng.randrange(SCREEN_W), rng.randrange(SCREEN_H)
+            pts = [(x, y)]
+            for _ in range(rng.randint(3, 7)):
+                x += rng.randint(-18, 18)
+                y += rng.randint(-18, 18)
+                pts.append((x, y))
+            pygame.draw.lines(g, (24, 25, 27), False, pts, rng.randint(1, 2))
+        # 오래된 핏자국 / 타이어 자국 / 맨홀
+        for _ in range(14):
+            self.splat(g, rng.randrange(SCREEN_W), rng.randrange(SCREEN_H), rng.randint(10, 24),
+                       (rng.randint(60, 80), 14, 16), rng)
+        for _ in range(5):
+            x, y = rng.randrange(100, SCREEN_W - 200), rng.randrange(300, 420)
+            pygame.draw.arc(g, (26, 26, 28), (x, y - 40, 220, 90), 0.2, 2.6, 3)
+        for (mx, my) in ((470, 360), (640, 560), (900, 330)):
+            pygame.draw.circle(g, (30, 30, 32), (mx, my), 15)
+            pygame.draw.circle(g, (56, 56, 58), (mx, my), 15, 2)
+            for k in range(-8, 9, 5):
+                pygame.draw.line(g, (50, 50, 52), (mx - 10, my + k), (mx + 10, my + k))
+
+        # ----- 장애물 배치 (건물 / 자동차 / 바리케이드 / 드럼통 / 쓰레기통) -----
+        buildings = [pygame.Rect(0, 0, 230, 200), pygame.Rect(1050, 0, 230, 200),
+                     pygame.Rect(0, 556, 210, 164), pygame.Rect(1070, 540, 210, 180)]
+        for b in buildings:
+            self._draw_building(g, b)
+        cars = [((330, 326, 112, 54), (120, 44, 38), False),
+                ((850, 362, 112, 54), (60, 84, 110), False),
+                ((612, 112, 54, 112), (150, 136, 110), True),
+                ((612, 540, 54, 112), (54, 70, 54), True),
+                ((250, 452, 112, 54), (90, 90, 96), False)]
+        for rect, color, vertical in cars:
+            self._draw_car(g, pygame.Rect(rect), color, vertical)
+        barriers = [pygame.Rect(430, 600, 130, 28), pygame.Rect(760, 160, 28, 110),
+                    pygame.Rect(930, 470, 120, 28)]
+        for b in barriers:
+            self._draw_barrier(g, b)
+        barrels = [pygame.Rect(300, 230, 32, 32), pygame.Rect(338, 244, 32, 32),
+                   pygame.Rect(980, 250, 32, 32), pygame.Rect(820, 600, 32, 32)]
+        for b in barrels:
+            self._draw_barrel(g, b)
+        dumpster = pygame.Rect(232, 640, 82, 44)
+        self._draw_dumpster(g, dumpster)
+        self.obstacles = buildings + [pygame.Rect(r) for r, _, _ in cars] + barriers + barrels + [dumpster]
+
+    def _shadow(self, g, rect, off=(9, 11), alpha=110):
+        s = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
+        s.fill((0, 0, 0, alpha))
+        g.blit(s, (rect.x + off[0], rect.y + off[1]))
+
+    def _draw_building(self, g, r):
+        rng = self.rng
+        self._shadow(g, r, (12, 14), 130)
+        pygame.draw.rect(g, (46, 44, 46), r)                       # 옥상
+        for _ in range(500):                                       # 타르 질감
+            x, y = rng.randint(r.left, r.right - 2), rng.randint(r.top, r.bottom - 2)
+            v = rng.randint(38, 54)
+            g.fill((v, v - 2, v), (x, y, 2, 2))
+        for y in range(r.top + 24, r.bottom - 10, 30):            # 방수 이음새
+            pygame.draw.line(g, (38, 36, 38), (r.left + 10, y), (r.right - 10, y))
+        pygame.draw.rect(g, (78, 72, 66), r, 7)                    # 난간
+        pygame.draw.rect(g, (28, 26, 28), r, 1)
+        # 에어컨 실외기
+        for _ in range(2):
+            ax = rng.randint(r.left + 20, r.right - 70)
+            ay = rng.randint(r.top + 20, r.bottom - 60)
+            pygame.draw.rect(g, (20, 20, 22), (ax + 4, ay + 5, 46, 38))
+            pygame.draw.rect(g, (98, 100, 104), (ax, ay, 46, 38))
+            pygame.draw.circle(g, (40, 42, 46), (ax + 23, ay + 19), 14)
+            for k in range(3):
+                a = k * 2.09
+                pygame.draw.line(g, (110, 112, 116), (ax + 23, ay + 19),
+                                 (ax + 23 + math.cos(a) * 12, ay + 19 + math.sin(a) * 12), 3)
+        # 깨진 채광창
+        sx, sy = rng.randint(r.left + 20, r.right - 60), rng.randint(r.top + 20, r.bottom - 50)
+        pygame.draw.rect(g, (24, 40, 48), (sx, sy, 40, 30))
+        pygame.draw.rect(g, (90, 96, 100), (sx, sy, 40, 30), 2)
+        pygame.draw.line(g, (130, 150, 160), (sx + 5, sy + 4), (sx + 22, sy + 20), 1)
+        pygame.draw.line(g, (130, 150, 160), (sx + 22, sy + 20), (sx + 35, sy + 8), 1)
+        # 잔해
+        for _ in range(10):
+            pygame.draw.circle(g, (70, 66, 60), (rng.randint(r.left + 8, r.right - 8),
+                                                 rng.randint(r.top + 8, r.bottom - 8)), rng.randint(2, 5))
+
+    def _draw_car(self, g, r, color, vertical):
+        rng = self.rng
+        w, h = (r.h, r.w) if vertical else (r.w, r.h)
+        s = pygame.Surface((w, h), pygame.SRCALPHA)
+        dark = lerp_color(color, (0, 0, 0), 0.5)
+        light = lerp_color(color, (255, 255, 255), 0.18)
+        for wx in (14, w - 30):                                    # 바퀴
+            pygame.draw.rect(s, (14, 14, 14), (wx, 0, 18, 6), border_radius=2)
+            pygame.draw.rect(s, (14, 14, 14), (wx, h - 6, 18, 6), border_radius=2)
+        pygame.draw.rect(s, dark, (0, 3, w, h - 6), border_radius=13)
+        pygame.draw.rect(s, color, (3, 6, w - 6, h - 12), border_radius=11)
+        pygame.draw.rect(s, (26, 34, 42), (int(w * 0.60), 9, int(w * 0.15), h - 18), border_radius=4)
+        pygame.draw.rect(s, (26, 34, 42), (int(w * 0.17), 10, int(w * 0.11), h - 20), border_radius=4)
+        pygame.draw.rect(s, light, (int(w * 0.30), 9, int(w * 0.29), h - 18), border_radius=5)
+        pygame.draw.line(s, (140, 160, 170), (int(w * 0.62), 12), (int(w * 0.72), h - 14), 1)
+        for _ in range(9):                                         # 녹 자국
+            pygame.draw.circle(s, (rng.randint(80, 110), rng.randint(50, 64), 34),
+                               (rng.randint(6, w - 6), rng.randint(8, h - 8)), rng.randint(2, 5))
+        pygame.draw.rect(s, (190, 180, 120), (w - 6, 9, 4, 8))     # 전조등
+        pygame.draw.rect(s, (90, 80, 60), (w - 6, h - 17, 4, 8))
+        pygame.draw.rect(s, (120, 20, 20), (2, 10, 3, 8))          # 후미등
+        pygame.draw.rect(s, (120, 20, 20), (2, h - 18, 3, 8))
+        if vertical:
+            s = pygame.transform.rotate(s, 90)
+        self._shadow(g, r, (8, 10), 120)
+        g.blit(s, r.topleft)
+        for _ in range(14):                                        # 깨진 유리 파편
+            pygame.draw.circle(g, (120, 150, 160), (r.centerx + rng.randint(-70, 70),
+                                                    r.centery + rng.randint(-50, 50)), 1)
+
+    def _draw_barrier(self, g, r):
+        self._shadow(g, r, (6, 8), 110)
+        pygame.draw.rect(g, (120, 118, 110), r, border_radius=4)
+        pygame.draw.rect(g, (86, 84, 80), r, 2, border_radius=4)
+        horiz = r.w > r.h
+        n = (r.w if horiz else r.h) // 20
+        for i in range(n):
+            col = (200, 160, 40) if i % 2 == 0 else (30, 30, 30)
+            if horiz:
+                pygame.draw.rect(g, col, (r.x + 4 + i * 20, r.centery - 4, 16, 8))
+            else:
+                pygame.draw.rect(g, col, (r.centerx - 4, r.y + 4 + i * 20, 8, 16))
+
+    def _draw_barrel(self, g, r):
+        c = r.center
+        pygame.draw.circle(g, (0, 0, 0), (c[0] + 5, c[1] + 6), r.w // 2)
+        pygame.draw.circle(g, (110, 40, 30), c, r.w // 2)
+        pygame.draw.circle(g, (80, 28, 22), c, r.w // 2, 3)
+        pygame.draw.circle(g, (80, 28, 22), c, r.w // 2 - 7, 2)
+        pygame.draw.circle(g, (90, 190, 70), c, 4)                 # 독성 폐기물 표식
+
+    def _draw_dumpster(self, g, r):
+        self._shadow(g, r, (7, 9), 120)
+        pygame.draw.rect(g, (40, 74, 50), r, border_radius=3)
+        pygame.draw.rect(g, (26, 50, 34), r, 3, border_radius=3)
+        for x in range(r.left + 10, r.right - 5, 14):
+            pygame.draw.line(g, (30, 58, 38), (x, r.top + 4), (x, r.bottom - 4), 2)
+
+    @staticmethod
+    def splat(g, x, y, size, color, rng=random):
+        """바닥에 피 웅덩이(데칼)를 그린다."""
+        pygame.draw.circle(g, color, (int(x), int(y)), int(size * 0.7))
+        for _ in range(7):
+            a = rng.uniform(0, math.tau)
+            d = rng.uniform(size * 0.3, size * 1.4)
+            pygame.draw.circle(g, color, (int(x + math.cos(a) * d), int(y + math.sin(a) * d)),
+                               max(1, int(rng.uniform(size * 0.12, size * 0.38))))
+
+    def blocked(self, x, y, margin=0):
+        """좌표가 장애물 안인지 검사."""
+        for r in self.obstacles:
+            if r.inflate(margin * 2, margin * 2).collidepoint(x, y):
+                return True
+        return False
+
+
+# ---------------------------------------------------------------------
+# 총알
+# ---------------------------------------------------------------------
+class Bullet:
+    """플레이어가 발사하는 총알. 이동과 수명만 담당하고 충돌은 Game 이 처리."""
+    __slots__ = ("x", "y", "px", "py", "vx", "vy", "damage", "pierce", "crit", "life", "alive", "hit_ids")
+    SPEED = 1150
+
+    def __init__(self, x, y, angle, damage, pierce=0, crit=False):
+        self.x, self.y = x, y
+        self.px, self.py = x, y          # 이전 위치 (궤적 표시용)
+        self.vx = math.cos(angle) * self.SPEED
+        self.vy = math.sin(angle) * self.SPEED
+        self.damage = damage
+        self.pierce = pierce             # 관통 가능 횟수
+        self.crit = crit
+        self.life = 0.9
+        self.alive = True
+        self.hit_ids = None              # 관통 시 같은 좀비 중복 타격 방지
+
+    def update(self, dt):
+        self.px, self.py = self.x, self.y
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+        self.life -= dt
+        if self.life <= 0 or not (-60 < self.x < SCREEN_W + 60 and -60 < self.y < SCREEN_H + 60):
+            self.alive = False
+
+    def draw(self, surf, ox, oy):
+        col = (255, 120, 80) if self.crit else (255, 236, 160)
+        tx, ty = self.x - self.vx * 0.022, self.y - self.vy * 0.022
+        pygame.draw.line(surf, (150, 110, 50), (tx + ox, ty + oy), (self.x + ox, self.y + oy), 4)
+        pygame.draw.line(surf, col, (tx + ox, ty + oy), (self.x + ox, self.y + oy), 2)
+
+
+# ---------------------------------------------------------------------
+# 플레이어
+# ---------------------------------------------------------------------
+class Player:
+    RADIUS = 16
+
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+        self.radius = self.RADIUS
+        self.angle = 0.0                 # 조준 각도
+        self.vx = self.vy = 0.0
+        self.kx = self.ky = 0.0          # 넉백 속도
+        # ---- 능력치 ----
+        self.max_hp = 100
+        self.hp = 100
+        self.speed = 235
+        self.damage = 15
+        self.fire_delay = 0.13
+        self.mag_size = 15
+        self.ammo = 15
+        self.reserve = 120
+        self.reload_time = 1.35
+        self.pierce = 0
+        self.multishot = 0
+        self.crit = 0.05
+        self.lifesteal = 0
+        # ---- 성장 ----
+        self.level = 1
+        self.xp = 0
+        self.xp_next = self.xp_needed(1)
+        # ---- 상태 타이머 ----
+        self.fire_cd = 0.0
+        self.reloading = False
+        self.reload_t = 0.0
+        self.invuln = 0.0                # 피격 후 무적 시간
+        self.hurt_flash = 0.0
+        self.muzzle_t = 0.0
+        self.recoil = 0.0
+        self.spread_heat = 0.0
+        self.walk_phase = 0.0
+        self.rapid_t = 0.0               # 속사 아이템 지속 시간
+        self.alive = True
+
+    @staticmethod
+    def xp_needed(level):
+        return int(40 + (level - 1) * 28 + (level - 1) ** 2 * 6)
+
+    # ----- 갱신 -----
+    def update(self, dt, keys, mouse, obstacles):
+        # 이동 입력 (WASD + 방향키)
+        mx = (keys[pygame.K_d] or keys[pygame.K_RIGHT]) - (keys[pygame.K_a] or keys[pygame.K_LEFT])
+        my = (keys[pygame.K_s] or keys[pygame.K_DOWN]) - (keys[pygame.K_w] or keys[pygame.K_UP])
+        if mx and my:
+            mx *= 0.7071
+            my *= 0.7071
+        target_vx, target_vy = mx * self.speed, my * self.speed
+        k = 1 - 0.0001 ** dt                      # 부드러운 가감속
+        self.vx = lerp(self.vx, target_vx, k)
+        self.vy = lerp(self.vy, target_vy, k)
+        self.x += (self.vx + self.kx) * dt
+        self.y += (self.vy + self.ky) * dt
+        decay = 0.0005 ** dt
+        self.kx *= decay
+        self.ky *= decay
+        # 장애물 / 화면 경계 충돌
+        for r in obstacles:
+            self.x, self.y, _ = resolve_circle_rect(self.x, self.y, self.radius, r)
+        self.x = clamp(self.x, self.radius, SCREEN_W - self.radius)
+        self.y = clamp(self.y, self.radius, SCREEN_H - self.radius)
+        # 마우스 방향으로 회전 (캐릭터 방향 전환)
+        self.angle = math.atan2(mouse[1] - self.y, mouse[0] - self.x)
+        moving = abs(self.vx) + abs(self.vy) > 30
+        if moving:
+            self.walk_phase += dt * 14
+        # 타이머
+        self.fire_cd -= dt
+        self.invuln = max(0.0, self.invuln - dt)
+        self.hurt_flash = max(0.0, self.hurt_flash - dt)
+        self.muzzle_t = max(0.0, self.muzzle_t - dt)
+        self.recoil = max(0.0, self.recoil - dt * 40)
+        self.spread_heat = max(0.0, self.spread_heat - dt * 1.6)
+        self.rapid_t = max(0.0, self.rapid_t - dt)
+        # 재장전 진행
+        if self.reloading:
+            self.reload_t += dt
+            if self.reload_t >= self.reload_time:
+                need = self.mag_size - self.ammo
+                take = min(need, self.reserve)
+                self.ammo += take
+                self.reserve -= take
+                self.reloading = False
+                return "reloaded"
+        return None
+
+    def muzzle_pos(self):
+        bx, by = rotate(34 - self.recoil, 6, self.angle)
+        return self.x + bx, self.y + by
+
+    def current_fire_delay(self):
+        return self.fire_delay * (0.5 if self.rapid_t > 0 else 1.0)
+
+    def can_fire(self):
+        return self.alive and not self.reloading and self.fire_cd <= 0 and self.ammo > 0
+
+    def fire(self):
+        """총알을 생성해 반환한다. (멀티샷 시 부채꼴 발사)"""
+        self.fire_cd = self.current_fire_delay()
+        self.ammo -= 1
+        self.muzzle_t = 0.055
+        self.recoil = 6
+        mx, my = self.muzzle_pos()
+        bullets = []
+        n = 1 + self.multishot
+        spread = 0.025 + self.spread_heat * 0.06
+        self.spread_heat = min(1.0, self.spread_heat + 0.12)
+        for i in range(n):
+            off = (i - (n - 1) / 2) * 0.11
+            ang = self.angle + off + random.uniform(-spread, spread)
+            crit = random.random() < self.crit
+            dmg = self.damage * (2.2 if crit else 1.0)
+            bullets.append(Bullet(mx, my, ang, dmg, self.pierce, crit))
+        return bullets
+
+    def start_reload(self):
+        if not self.reloading and self.ammo < self.mag_size and self.reserve > 0:
+            self.reloading = True
+            self.reload_t = 0.0
+            return True
+        return False
+
+    def take_damage(self, amount, from_x, from_y):
+        """피해 적용. 무적 시간이면 무시하고 False."""
+        if self.invuln > 0 or not self.alive:
+            return False
+        self.hp -= amount
+        self.invuln = 0.55
+        self.hurt_flash = 0.25
+        a = math.atan2(self.y - from_y, self.x - from_x)
+        self.kx += math.cos(a) * 420
+        self.ky += math.sin(a) * 420
+        if self.hp <= 0:
+            self.hp = 0
+            self.alive = False
+        return True
+
+    def heal(self, amount):
+        before = self.hp
+        self.hp = min(self.max_hp, self.hp + amount)
+        return self.hp - before
+
+    def add_xp(self, amount):
+        """경험치 추가. 레벨업 횟수를 반환."""
+        self.xp += amount
+        ups = 0
+        while self.xp >= self.xp_next:
+            self.xp -= self.xp_next
+            self.level += 1
+            ups += 1
+            self.xp_next = self.xp_needed(self.level)
+        return ups
+
+    # ----- 그리기 -----
+    def draw(self, surf, ox, oy):
+        if not self.alive:
+            return
+        # 피격 무적 중 깜빡임
+        if self.invuln > 0 and int(self.invuln * 22) % 2 == 0:
+            return
+        x, y, a = self.x + ox, self.y + oy, self.angle
+        hurt = self.hurt_flash > 0
+        jacket = (200, 70, 70) if hurt else (52, 96, 150)
+        jacket_dark = (120, 30, 30) if hurt else (30, 56, 92)
+        skin = (226, 180, 140)
+        # 그림자
+        pygame.draw.ellipse(surf, (10, 10, 12), (x - 17, y - 9, 38, 30))
+        # 다리 (걷기 애니메이션)
+        step = math.sin(self.walk_phase) * 7
+        for side, ph in ((-1, step), (1, -step)):
+            lx, ly = rotate(ph, side * 8, a)
+            pygame.draw.circle(surf, (30, 30, 34), (x + lx, y + ly), 6)
+        # 배낭
+        bx, by = rotate(-12, 0, a)
+        pygame.draw.circle(surf, (70, 64, 46), (x + bx, y + by), 10)
+        # 몸통
+        pygame.draw.circle(surf, jacket_dark, (x, y), self.radius)
+        pygame.draw.circle(surf, jacket, (x, y), self.radius - 3)
+        # 총 (소총)
+        r = self.recoil
+        gun = [(6 - r, 3), (36 - r, 3), (36 - r, 9), (6 - r, 9)]
+        pygame.draw.polygon(surf, (22, 22, 24), rot_poly(gun, a, x, y))
+        mag = [(16 - r, 9), (21 - r, 9), (19 - r, 15), (15 - r, 15)]
+        pygame.draw.polygon(surf, (40, 40, 44), rot_poly(mag, a, x, y))
+        # 손
+        for hx, hy in ((10 - r, 9), (24 - r, 7)):
+            px, py = rotate(hx, hy, a)
+            pygame.draw.circle(surf, skin, (x + px, y + py), 4)
+        # 머리 (헬멧)
+        hx, hy = rotate(2, 0, a)
+        pygame.draw.circle(surf, skin, (x + hx, y + hy), 9)
+        pygame.draw.circle(surf, (56, 66, 48), (x + hx - math.cos(a) * 2, y + hy - math.sin(a) * 2), 9)
+        pygame.draw.circle(surf, (40, 48, 34), (x + hx - math.cos(a) * 2, y + hy - math.sin(a) * 2), 9, 2)
+        # 총구 화염
+        if self.muzzle_t > 0:
+            mx, my = self.muzzle_pos()
+            mx += ox
+            my += oy
+            surf.blit(Assets.glow(46, (255, 170, 60)), (mx - 46, my - 46), special_flags=pygame.BLEND_RGB_ADD)
+            flame = [(0, 0), (10, -7), (26, 0), (10, 7)]
+            pygame.draw.polygon(surf, (255, 200, 80), rot_poly(flame, a, mx, my))
+            core = [(0, 0), (6, -3), (14, 0), (6, 3)]
+            pygame.draw.polygon(surf, (255, 255, 220), rot_poly(core, a, mx, my))
+            for side in (-1, 1):
+                sx, sy = rotate(8, side * 10, a)
+                pygame.draw.line(surf, (255, 190, 70), (mx, my), (mx + sx, my + sy), 2)
+
+
+# ---------------------------------------------------------------------
+# 좀비
+# ---------------------------------------------------------------------
+ZOMBIE_TYPES = {
+    #           이름          반경  체력  속도  공격력 경험치 점수   몸 색상          옷 색상
+    "normal": dict(name="WALKER", radius=15, hp=30, speed=72, damage=10, xp=10, score=100,
+                   color=(98, 138, 84), cloth=(70, 62, 58)),
+    "fast": dict(name="RUNNER", radius=12, hp=18, speed=140, damage=7, xp=13, score=150,
+                 color=(176, 168, 80), cloth=(90, 40, 40)),
+    "tank": dict(name="BRUTE", radius=23, hp=130, speed=47, damage=20, xp=32, score=350,
+                 color=(122, 88, 132), cloth=(52, 52, 62)),
+    "boss": dict(name="THE BUTCHER", radius=42, hp=950, speed=60, damage=32, xp=260, score=5000,
+                 color=(158, 50, 44), cloth=(64, 40, 30)),
+}
+DEATH_TIME = 0.4
+
+
+class Zombie:
+    _next_id = 0
+
+    def __init__(self, kind, x, y, wave=1):
+        Zombie._next_id += 1
+        self.id = Zombie._next_id
+        cfg = ZOMBIE_TYPES[kind]
+        self.kind = kind
+        self.name = cfg["name"]
+        self.x, self.y = x, y
+        self.radius = cfg["radius"]
+        hp_scale = 1 + 0.16 * (wave - 1)
+        if kind == "boss":
+            hp_scale = 1 + 0.55 * (wave // 5 - 1) + 0.1 * (wave - 1)
+        self.max_hp = cfg["hp"] * hp_scale
+        self.hp = self.max_hp
+        self.speed = cfg["speed"] * min(1.45, 1 + 0.028 * (wave - 1)) * random.uniform(0.9, 1.1)
+        self.damage = cfg["damage"] * (1 + 0.05 * (wave - 1))
+        self.xp = cfg["xp"]
+        self.score = cfg["score"]
+        self.color = cfg["color"]
+        self.dark = lerp_color(cfg["color"], (0, 0, 0), 0.45)
+        self.cloth = cfg["cloth"]
+        self.angle = 0.0
+        self.kx = self.ky = 0.0
+        self.attack_cd = 0.0
+        self.flash = 0.0
+        self.walk_phase = random.uniform(0, 6.28)
+        self.dying = False
+        self.dying_t = 0.0
+        self.dead = False                 # 리스트에서 제거 가능
+        # 보스 전용 돌진 패턴
+        self.state = "chase"
+        self.state_t = 0.0
+        self.charge_cd = 3.5
+        self.charge_dir = (0.0, 0.0)
+        # 경로 막힘 감지(장애물 우회용)
+        self.stuck_t = 0.0
+        self.detour = 0
+
+    @property
+    def active(self):
+        return not self.dying and not self.dead
+
+    def take_hit(self, dmg, angle, knock=160):
+        """총알 피격. 사망 시 True."""
+        self.hp -= dmg
+        self.flash = 0.08
+        resist = {"tank": 0.35, "boss": 0.08}.get(self.kind, 1.0)
+        if self.state == "charge":
+            resist = 0.0
+        self.kx += math.cos(angle) * knock * resist
+        self.ky += math.sin(angle) * knock * resist
+        if self.hp <= 0 and not self.dying:
+            self.dying = True
+            self.dying_t = 0.0
+            return True
+        return False
+
+    def update(self, dt, tx, ty, grid, obstacles, game=None):
+        """목표(tx, ty)를 추적한다. 분리력으로 서로 겹치지 않게 한다."""
+        if self.dying:
+            self.dying_t += dt
+            if self.dying_t >= DEATH_TIME:
+                self.dead = True
+            return
+        self.flash = max(0.0, self.flash - dt)
+        self.attack_cd = max(0.0, self.attack_cd - dt)
+        dx, dy = tx - self.x, ty - self.y
+        dist = math.hypot(dx, dy) or 1.0
+        dirx, diry = dx / dist, dy / dist
+        speed = self.speed
+
+        # ----- 보스 돌진 패턴 -----
+        if self.kind == "boss":
+            self.state_t += dt
+            if self.state == "chase":
+                self.charge_cd -= dt
+                if self.charge_cd <= 0 and dist < 650:
+                    self.state, self.state_t = "windup", 0.0
+                    if game:
+                        game.add_shake(4)
+            elif self.state == "windup":
+                speed = 0
+                if self.state_t > 0.85:
+                    self.state, self.state_t = "charge", 0.0
+                    self.charge_dir = (dirx, diry)
+                    if game:
+                        game.add_shake(8)
+            elif self.state == "charge":
+                dirx, diry = self.charge_dir
+                speed = 470
+                if game and random.random() < 0.6:
+                    game.spawn_particle(self.x, self.y, random.uniform(-40, 40), random.uniform(-40, 40),
+                                        0.4, (80, 70, 60), 6, 0.9)
+                if self.state_t > 0.75:
+                    self.state, self.state_t = "recover", 0.0
+            elif self.state == "recover":
+                speed *= 0.3
+                if self.state_t > 0.7:
+                    self.state, self.state_t = "chase", 0.0
+                    self.charge_cd = random.uniform(3.0, 4.5)
+
+        # 장애물에 막혀 있으면 옆으로 우회
+        if self.detour:
+            dirx, diry = rotate(dirx, diry, 1.25 * self.detour)
+
+        # ----- 분리력 (주변 좀비와 겹침 방지) -----
+        sepx = sepy = 0.0
+        r = self.radius
+        for o in grid.query(self.x, self.y, r + 26):
+            if o is self or not o.active:
+                continue
+            ox, oy = self.x - o.x, self.y - o.y
+            d2 = ox * ox + oy * oy
+            min_d = r + o.radius
+            if 0.01 < d2 < min_d * min_d:
+                d = math.sqrt(d2)
+                push = (min_d - d) / min_d
+                sepx += ox / d * push
+                sepy += oy / d * push
+
+        self.walk_phase += dt * speed * 0.09
+        if speed > 0:
+            self.angle = math.atan2(diry, dirx)
+        vx = dirx * speed + sepx * 140 + self.kx
+        vy = diry * speed + sepy * 140 + self.ky
+        old_x, old_y = self.x, self.y
+        self.x += vx * dt
+        self.y += vy * dt
+        decay = 0.0008 ** dt
+        self.kx *= decay
+        self.ky *= decay
+
+        hit_wall = False
+        for rect in obstacles:
+            self.x, self.y, hit = resolve_circle_rect(self.x, self.y, r, rect)
+            hit_wall = hit_wall or hit
+        if hit_wall and self.state == "charge":
+            self.state, self.state_t = "recover", 0.0       # 보스가 벽에 부딪히면 돌진 종료
+            if game:
+                game.add_shake(10)
+        # 거의 움직이지 못했다면 막힌 것으로 보고 우회 방향을 정한다
+        moved = abs(self.x - old_x) + abs(self.y - old_y)
+        if hit_wall and moved < speed * dt * 0.35:
+            self.stuck_t += dt
+            if self.stuck_t > 0.25 and not self.detour:
+                self.detour = random.choice((-1, 1))
+        else:
+            self.stuck_t = max(0.0, self.stuck_t - dt)
+            if self.stuck_t <= 0:
+                self.detour = 0
+        self.x = clamp(self.x, -90, SCREEN_W + 90)
+        self.y = clamp(self.y, -90, SCREEN_H + 90)
+
+    def draw(self, surf, ox, oy, t):
+        x, y = self.x + ox, self.y + oy
+        r = self.radius
+        a = self.angle
+        body, dark, cloth = self.color, self.dark, self.cloth
+        if self.dying:
+            # 처치 애니메이션: 쓰러지며 작아지고 어두워짐
+            k = self.dying_t / DEATH_TIME
+            r = r * (1 - 0.45 * k)
+            body = lerp_color(body, C_BLOOD_DARK, k)
+            dark = lerp_color(dark, (20, 6, 6), k)
+            cloth = lerp_color(cloth, (20, 6, 6), k)
+            a += k * 1.4
+        elif self.flash > 0:
+            body = dark = cloth = (255, 255, 255)
+        ri = max(2, int(r))
+        # 보스 돌진 예고 표시
+        if self.kind == "boss" and self.state == "windup" and not self.dying:
+            pulse = int(r + 14 + math.sin(t * 30) * 5)
+            pygame.draw.circle(surf, (255, 40, 40), (int(x), int(y)), pulse, 3)
+            ex, ey = x + math.cos(a) * 180, y + math.sin(a) * 180
+            pygame.draw.line(surf, (200, 30, 30), (x, y), (ex, ey), 2)
+        # 그림자
+        pygame.draw.ellipse(surf, (10, 10, 12), (x - r, y - r * 0.4, r * 2.2, r * 1.6))
+        # 팔 (앞으로 뻗은 좀비 팔, 흔들림)
+        if not self.dying or self.dying_t < DEATH_TIME * 0.6:
+            sway = math.sin(self.walk_phase) * 0.22 * r
+            arm_w = max(3, int(r * 0.36))
+            for side in (-1, 1):
+                sx, sy = rotate(0, side * r * 0.72, a)
+                hx, hy = rotate(r * 1.3 + side * sway, side * r * 0.55, a)
+                pygame.draw.line(surf, dark, (x + sx, y + sy), (x + hx, y + hy), arm_w)
+                pygame.draw.circle(surf, body, (x + hx, y + hy), max(2, int(r * 0.24)))
+        # 몸통
+        pygame.draw.circle(surf, dark, (int(x), int(y)), ri)
+        pygame.draw.circle(surf, cloth, (int(x), int(y)), max(1, ri - 2))
+        cx, cy = rotate(-r * 0.15, r * 0.2, a)
+        pygame.draw.circle(surf, lerp_color(cloth, body, 0.35), (x + cx, y + cy), max(1, int(r * 0.45)))
+        # 보스 어깨 가시
+        if self.kind == "boss":
+            for side in (-1, 1):
+                for k in range(3):
+                    px, py = rotate(-r * 0.3 + k * r * 0.25, side * r * 0.95, a)
+                    pygame.draw.circle(surf, (70, 66, 60), (x + px, y + py), max(2, int(r * 0.12)))
+        if self.kind == "tank":
+            pygame.draw.circle(surf, lerp_color(dark, (0, 0, 0), 0.2), (int(x), int(y)), ri, 3)
+        # 머리
+        hx, hy = rotate(r * 0.32, 0, a)
+        pygame.draw.circle(surf, body, (x + hx, y + hy), max(2, int(r * 0.55)))
+        # 붉은 눈
+        if not self.dying:
+            for side in (-1, 1):
+                ex, ey = rotate(r * 0.68, side * r * 0.2, a)
+                pygame.draw.circle(surf, (255, 50, 30), (x + ex, y + ey), max(1, int(r * 0.11)))
+        # 작은 체력바 (보스 제외, 다친 경우만)
+        if self.kind != "boss" and not self.dying and self.hp < self.max_hp:
+            w = int(r * 2)
+            bx, by = int(x - r), int(y - r - 10)
+            pygame.draw.rect(surf, (20, 10, 10), (bx, by, w, 4))
+            pygame.draw.rect(surf, (220, 60, 50), (bx, by, int(w * max(0, self.hp) / self.max_hp), 4))
+
+
+# ---------------------------------------------------------------------
+# 아이템
+# ---------------------------------------------------------------------
+ITEM_TYPES = {
+    "medkit": dict(label="MEDKIT", color=(235, 70, 70)),
+    "ammo": dict(label="AMMO", color=(230, 190, 70)),
+    "rapid": dict(label="RAPID FIRE", color=(110, 210, 255)),
+}
+
+
+class Item:
+    LIFETIME = 14.0
+
+    def __init__(self, kind, x, y):
+        self.kind = kind
+        self.x, self.y = x, y
+        self.radius = 14
+        self.life = self.LIFETIME
+        self.t = random.uniform(0, 6)
+        self.alive = True
+        self.color = ITEM_TYPES[kind]["color"]
+
+    def update(self, dt, player):
+        self.t += dt
+        self.life -= dt
+        # 플레이어 근처면 자석처럼 끌려옴
+        dx, dy = player.x - self.x, player.y - self.y
+        d = math.hypot(dx, dy)
+        if 0 < d < 110:
+            pull = 380 * (1 - d / 110) + 60
+            self.x += dx / d * pull * dt
+            self.y += dy / d * pull * dt
+        if self.life <= 0:
+            self.alive = False
+
+    def draw(self, surf, ox, oy):
+        # 사라지기 3초 전부터 깜빡임
+        if self.life < 3 and int(self.life * 8) % 2 == 0:
+            return
+        x = int(self.x + ox)
+        y = int(self.y + oy + math.sin(self.t * 4) * 3)
+        surf.blit(Assets.glow(30, self.color), (x - 30, y - 30), special_flags=pygame.BLEND_RGB_ADD)
+        pygame.draw.circle(surf, self.color, (x, y), 18 + int(math.sin(self.t * 5) * 2), 1)
+        pygame.draw.ellipse(surf, (8, 8, 10), (x - 12, y + 8, 26, 9))
+        if self.kind == "medkit":
+            pygame.draw.rect(surf, (235, 235, 230), (x - 12, y - 10, 24, 20), border_radius=3)
+            pygame.draw.rect(surf, (220, 40, 40), (x - 3, y - 7, 6, 14))
+            pygame.draw.rect(surf, (220, 40, 40), (x - 8, y - 3, 16, 6))
+        elif self.kind == "ammo":
+            pygame.draw.rect(surf, (88, 96, 52), (x - 13, y - 10, 26, 20), border_radius=2)
+            pygame.draw.rect(surf, (60, 66, 34), (x - 13, y - 10, 26, 20), 2, border_radius=2)
+            for k in range(3):
+                pygame.draw.rect(surf, (230, 190, 70), (x - 8 + k * 6, y - 6, 4, 10))
+                pygame.draw.rect(surf, (180, 120, 50), (x - 8 + k * 6, y - 8, 4, 3))
+        else:
+            pygame.draw.circle(surf, (30, 60, 90), (x, y), 12)
+            bolt = [(x + 2, y - 10), (x - 6, y + 1), (x - 1, y + 1), (x - 3, y + 10), (x + 6, y - 2), (x + 1, y - 2)]
+            pygame.draw.polygon(surf, (150, 230, 255), bolt)
+
+
+# ---------------------------------------------------------------------
+# UI 버튼
+# ---------------------------------------------------------------------
+class Button:
+    def __init__(self, label, center, size=(300, 62), accent=C_RED):
+        self.label = label
+        self.rect = pygame.Rect(0, 0, *size)
+        self.rect.center = center
+        self.accent = accent
+        self.hover = 0.0      # 0~1 호버 애니메이션
+
+    def update(self, dt, mouse):
+        target = 1.0 if self.rect.collidepoint(mouse) else 0.0
+        self.hover = lerp(self.hover, target, 1 - 0.0005 ** dt)
+
+    def clicked(self, event):
+        return event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and self.rect.collidepoint(event.pos)
+
+    def draw(self, surf):
+        h = self.hover
+        r = self.rect.inflate(int(14 * h), int(6 * h))
+        bg = lerp_color((24, 26, 30), lerp_color(self.accent, (0, 0, 0), 0.45), h)
+        pygame.draw.rect(surf, (0, 0, 0), r.move(4, 5), border_radius=10)
+        pygame.draw.rect(surf, bg, r, border_radius=10)
+        pygame.draw.rect(surf, lerp_color((90, 92, 98), self.accent, h), r, 2, border_radius=10)
+        pygame.draw.rect(surf, self.accent, (r.x + 10, r.y + 12, 5, r.h - 24), border_radius=2)
+        draw_text(surf, self.label, 38, lerp_color(C_WHITE, (255, 255, 255), h), r.center, anchor="center")
+
+
+# ---------------------------------------------------------------------
+# 레벨업 강화 목록
+# ---------------------------------------------------------------------
+UPGRADES = [
+    # 키,        제목,            설명,                      아이콘 텍스트, 색상
+    ("damage", "FIREPOWER", "Bullet damage +25%", "DMG", (255, 110, 80)),
+    ("firerate", "TRIGGER FINGER", "Fire rate +15%", "ROF", (255, 190, 70)),
+    ("speed", "ADRENALINE", "Move speed +10%", "SPD", (120, 255, 140)),
+    ("maxhp", "THICK SKIN", "Max HP +20 and heal 20", "HP", (255, 80, 100)),
+    ("mag", "EXTENDED MAG", "Magazine +5 rounds", "MAG", (230, 220, 120)),
+    ("reload", "QUICK HANDS", "Reload speed +20%", "RLD", (150, 200, 255)),
+    ("pierce", "AP ROUNDS", "Bullets pierce +1 zombie", "PRC", (200, 150, 255)),
+    ("multishot", "SPREAD SHOT", "+1 bullet per shot", "x2", (255, 150, 220)),
+    ("lifesteal", "BLOOD PACT", "Heal +1 HP per kill", "LS", (220, 40, 60)),
+    ("crit", "HEADHUNTER", "Critical chance +10%", "CRT", (255, 240, 120)),
+]
+
+
+# ---------------------------------------------------------------------
+# 게임 전체 관리
+# ---------------------------------------------------------------------
+class Game:
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_caption(GAME_TITLE)
+        self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+        self.clock = pygame.time.Clock()
+        self.running = True
+        try:
+            pygame.mouse.set_visible(False)      # 커스텀 조준점 사용
+        except Exception:
+            pass
+        self.map = CityMap()
+        self.red_vignette = make_vignette((200, 0, 0), 0.75, power=1.6, inner=0.35)
+        self.best = Storage.load()
+        self.t = 0.0                             # 전체 경과 시간 (애니메이션용)
+        self.show_fps = False
+        # 메뉴용 연출 요소
+        self.rain = [[random.uniform(0, SCREEN_W), random.uniform(0, SCREEN_H), random.uniform(500, 800)]
+                     for _ in range(110)]
+        self.menu_grid = SpatialGrid(64)
+        self.menu_zombies = []
+        for _ in range(9):
+            self._spawn_menu_zombie(initial=True)
+        self.drips = [[random.uniform(-250, 250), random.uniform(0, 30), random.uniform(8, 22)] for _ in range(14)]
+        # 버튼
+        self.btn_start = Button("START GAME", (SCREEN_W // 2, 452), (330, 66))
+        self.btn_restart = Button("RESTART", (SCREEN_W // 2 - 175, 600), (300, 62))
+        self.btn_menu = Button("MAIN MENU", (SCREEN_W // 2 + 175, 600), (300, 62), accent=(120, 140, 160))
+        self.btn_resume = Button("RESUME", (SCREEN_W // 2, 330), (300, 62), accent=C_TOXIC)
+        self.btn_p_restart = Button("RESTART", (SCREEN_W // 2, 410), (300, 62))
+        self.btn_p_menu = Button("MAIN MENU", (SCREEN_W // 2, 490), (300, 62), accent=(120, 140, 160))
+        self.state = "menu"
+        self.reset()
+
+    # =================================================================
+    # 초기화
+    # =================================================================
+    def reset(self):
+        """새 게임을 위해 모든 게임 상태를 초기화한다."""
+        self.ground = self.map.base.copy()       # 피 자국이 쌓이는 바닥 (재시작 시 새로 복사)
+        self.player = Player(SCREEN_W / 2 + 40, SCREEN_H / 2 + 20)
+        self.zombies = []
+        self.bullets = []
+        self.items = []
+        self.particles = []
+        self.texts = []
+        self.grid = SpatialGrid(64)
+        self.score = 0
+        self.kills = 0
+        self.survival_time = 0.0
+        self.combo = 0
+        self.combo_t = 0.0
+        self.shake = 0.0
+        self.damage_flash = 0.0
+        self.wave = 0
+        self.wave_state = "intermission"         # intermission / active / cleared
+        self.wave_timer = 2.0
+        self.spawn_queue = []
+        self.spawn_timer = 0.0
+        self.banner = None                       # (제목, 부제, 색상, 남은시간)
+        self.boss = None
+        self.pending_levelups = 0
+        self.upgrade_choices = []
+        self.card_rects = []
+        self.levelup_flash = 0.0
+        self.no_ammo_t = 0.0
+        self.death_t = 0.0
+        self.go_t = 0.0
+        self.new_record = False
+        self.stats_saved = False
+        self.show_banner("GET READY", "Survive as long as you can", C_TOXIC, 2.0)
+
+    def start_game(self):
+        self.reset()
+        self.state = "playing"
+
+    # =================================================================
+    # 이펙트 생성 보조
+    # =================================================================
+    def add_shake(self, amount):
+        self.shake = min(18.0, max(self.shake, amount))
+
+    def spawn_particle(self, x, y, vx, vy, life, color, size, drag=0.88, kind="dot"):
+        if len(self.particles) < MAX_PARTICLES:
+            self.particles.append(Particle(x, y, vx, vy, life, color, size, drag, kind))
+
+    def burst(self, x, y, n, color, speed=(60, 260), life=(0.25, 0.6), size=(2, 5), kind="dot"):
+        for _ in range(n):
+            a = random.uniform(0, math.tau)
+            s = random.uniform(*speed)
+            self.spawn_particle(x, y, math.cos(a) * s, math.sin(a) * s, random.uniform(*life),
+                                color, random.uniform(*size), 0.88, kind)
+
+    def float_text(self, x, y, text, color, size=26, life=0.9):
+        if len(self.texts) >= MAX_FLOAT_TEXTS:
+            self.texts.pop(0)
+        self.texts.append(FloatingText(x, y, text, color, size, life))
+
+    def show_banner(self, title, sub, color, dur=2.4):
+        self.banner = [title, sub, color, dur, dur]
+
+    # =================================================================
+    # 웨이브 시스템
+    # =================================================================
+    def start_wave(self, n):
+        self.wave = n
+        self.wave_state = "active"
+        count = int(6 + n * 3.6)
+        queue = []
+        for _ in range(count):
+            roll = random.random()
+            fast_w = min(0.34, 0.09 * (n - 1)) if n >= 2 else 0
+            tank_w = min(0.24, 0.06 * (n - 2)) if n >= 3 else 0
+            if roll < tank_w:
+                queue.append("tank")
+            elif roll < tank_w + fast_w:
+                queue.append("fast")
+            else:
+                queue.append("normal")
+        random.shuffle(queue)
+        if n % 5 == 0:
+            queue.insert(len(queue) // 3, "boss")     # 5웨이브마다 보스 등장
+            self.show_banner("WAVE %d" % n, "!! BOSS INCOMING !!", C_RED, 3.0)
+        else:
+            self.show_banner("WAVE %d" % n, "%d zombies approaching" % count, C_AMBER, 2.4)
+        self.spawn_queue = queue
+        self.spawn_timer = 0.6
+        self.add_shake(5)
+
+    def spawn_interval(self):
+        return max(0.22, 1.05 - self.wave * 0.06)
+
+    def pick_spawn_point(self):
+        """화면 밖 도로/공터 입구 중 하나에서 등장 위치를 고른다."""
+        for _ in range(12):
+            side = random.randint(0, 3)
+            if side == 0:
+                x, y = random.uniform(250, 1030), -40
+            elif side == 1:
+                x, y = random.uniform(230, 1050), SCREEN_H + 40
+            elif side == 2:
+                x, y = -40, random.uniform(220, 530)
+            else:
+                x, y = SCREEN_W + 40, random.uniform(220, 520)
+            if math.hypot(x - self.player.x, y - self.player.y) > 260:
+                return x, y
+        return -40, 360
+
+    def update_waves(self, dt):
+        if self.wave_state == "intermission":
+            self.wave_timer -= dt
+            if self.wave_timer <= 0:
+                self.start_wave(self.wave + 1)
+        elif self.wave_state == "active":
+            alive = sum(1 for z in self.zombies if z.active)
+            if self.spawn_queue:
+                self.spawn_timer -= dt
+                if self.spawn_timer <= 0 and alive < MAX_ALIVE_ZOMBIES:
+                    # 가끔 2~3마리 무리 등장
+                    group = 1 if random.random() < 0.7 else random.randint(2, 3)
+                    x, y = self.pick_spawn_point()
+                    for i in range(group):
+                        if not self.spawn_queue:
+                            break
+                        kind = self.spawn_queue.pop()
+                        z = Zombie(kind, x + random.uniform(-25, 25), y + random.uniform(-25, 25), self.wave)
+                        self.zombies.append(z)
+                        if kind == "boss":
+                            self.boss = z
+                            self.add_shake(12)
+                            self.float_text(SCREEN_W / 2, 200, "THE BUTCHER HAS ARRIVED", C_RED, 40, 2.2)
+                    self.spawn_timer = self.spawn_interval()
+            elif alive == 0:
+                bonus = 400 * self.wave
+                self.score += bonus
+                self.wave_state = "cleared"
+                self.wave_timer = 3.0
+                self.show_banner("WAVE %d CLEARED" % self.wave, "+%d BONUS" % bonus, C_TOXIC, 2.6)
+                # 웨이브 사이 보급품: 탄약이 부족하면 탄약 상자 지급
+                p = self.player
+                if p.reserve + p.ammo < p.mag_size * 3:
+                    self.drop_item("ammo", *self.random_open_point())
+                if p.hp < p.max_hp * 0.5:
+                    self.drop_item("medkit", *self.random_open_point())
+        elif self.wave_state == "cleared":
+            self.wave_timer -= dt
+            if self.wave_timer <= 0:
+                self.wave_state = "intermission"
+                self.wave_timer = 0.4
+
+    def random_open_point(self):
+        for _ in range(30):
+            x, y = random.uniform(120, SCREEN_W - 120), random.uniform(140, SCREEN_H - 120)
+            if not self.map.blocked(x, y, 24):
+                return x, y
+        return SCREEN_W / 2, SCREEN_H / 2
+
+    # =================================================================
+    # 아이템 / 처치 처리
+    # =================================================================
+    def drop_item(self, kind, x, y):
+        if len(self.items) < 14:
+            self.items.append(Item(kind, x, y))
+
+    def roll_drops(self, z):
+        p = self.player
+        x, y = z.x, z.y
+        if z.kind == "boss":
+            self.drop_item("medkit", x - 30, y)
+            self.drop_item("ammo", x + 30, y)
+            self.drop_item("rapid", x, y + 30)
+            return
+        mult = 2.0 if z.kind == "tank" else 1.0
+        med = 0.05 + (0.08 if p.hp < p.max_hp * 0.4 else 0)
+        ammo = 0.09 + (0.14 if p.reserve + p.ammo < p.mag_size * 2 else 0)
+        rapid = 0.02
+        roll = random.random()
+        if roll < med * mult:
+            self.drop_item("medkit", x, y)
+        elif roll < (med + ammo) * mult:
+            self.drop_item("ammo", x, y)
+        elif roll < (med + ammo + rapid) * mult:
+            self.drop_item("rapid", x, y)
+
+    def pickup(self, item):
+        p = self.player
+        if item.kind == "medkit":
+            healed = p.heal(30)
+            self.float_text(item.x, item.y - 20, "+%d HP" % healed, (255, 110, 110), 30)
+        elif item.kind == "ammo":
+            amount = p.mag_size * 3
+            p.reserve += amount
+            self.float_text(item.x, item.y - 20, "+%d AMMO" % amount, C_AMBER, 30)
+        else:
+            p.rapid_t = 8.0
+            self.float_text(item.x, item.y - 20, "RAPID FIRE!", C_CYAN, 32)
+        # 획득 효과: 링 + 반짝임
+        self.spawn_particle(item.x, item.y, 0, 0, 0.45, item.color, 46, 1.0, "ring")
+        self.burst(item.x, item.y, 16, item.color, (80, 240), (0.25, 0.5), (2, 4), "spark")
+        self.score += 25
+
+    def on_zombie_killed(self, z):
+        p = self.player
+        self.kills += 1
+        self.combo += 1
+        self.combo_t = 2.2
+        mult = 1 + min(self.combo, 30) * 0.05
+        gained = int(z.score * (1 + 0.1 * (self.wave - 1)) * mult)
+        self.score += gained
+        if p.lifesteal:
+            p.heal(p.lifesteal)
+        # 피 분출 + 바닥 데칼
+        big = z.kind in ("tank", "boss")
+        self.burst(z.x, z.y, 34 if big else 18, C_BLOOD, (80, 340), (0.3, 0.8), (2, 6))
+        self.burst(z.x, z.y, 8, (60, 90, 50), (60, 200), (0.3, 0.6), (2, 4))
+        CityMap.splat(self.ground, z.x, z.y, z.radius * (1.3 if big else 1.0),
+                      (random.randint(90, 120), 12, 16))
+        self.float_text(z.x, z.y - z.radius - 8, "+%d" % gained, (255, 230, 120), 24, 0.8)
+        if big:
+            self.add_shake(14 if z.kind == "boss" else 6)
+        if z is self.boss:
+            self.boss = None
+            self.show_banner("BOSS DEFEATED", "+%d" % gained, C_AMBER, 2.4)
+        ups = p.add_xp(z.xp)
+        if ups:
+            self.pending_levelups += ups
+            p.heal(10)
+            self.levelup_flash = 0.6
+            self.burst(p.x, p.y, 30, C_TOXIC, (100, 320), (0.4, 0.8), (2, 4), "spark")
+        self.roll_drops(z)
+
+    # =================================================================
+    # 레벨업 강화
+    # =================================================================
+    def upgrade_available(self, key):
+        p = self.player
+        caps = {
+            "firerate": p.fire_delay > 0.055, "speed": p.speed < 380, "reload": p.reload_time > 0.45,
+            "pierce": p.pierce < 4, "multishot": p.multishot < 4, "crit": p.crit < 0.6,
+            "lifesteal": p.lifesteal < 5,
+        }
+        return caps.get(key, True)
+
+    def open_levelup(self):
+        pool = [u for u in UPGRADES if self.upgrade_available(u[0])]
+        self.upgrade_choices = random.sample(pool, min(3, len(pool)))
+        w, h, gap = 300, 300, 40
+        total = len(self.upgrade_choices) * w + (len(self.upgrade_choices) - 1) * gap
+        x0 = (SCREEN_W - total) // 2
+        self.card_rects = [pygame.Rect(x0 + i * (w + gap), 250, w, h) for i in range(len(self.upgrade_choices))]
+        self.state = "levelup"
+
+    def apply_upgrade(self, key):
+        p = self.player
+        if key == "damage":
+            p.damage *= 1.25
+        elif key == "firerate":
+            p.fire_delay *= 0.87
+        elif key == "speed":
+            p.speed *= 1.10
+        elif key == "maxhp":
+            p.max_hp += 20
+            p.heal(20)
+        elif key == "mag":
+            p.mag_size += 5
+        elif key == "reload":
+            p.reload_time *= 0.8
+        elif key == "pierce":
+            p.pierce += 1
+        elif key == "multishot":
+            p.multishot += 1
+        elif key == "lifesteal":
+            p.lifesteal += 1
+        elif key == "crit":
+            p.crit += 0.10
+        self.pending_levelups -= 1
+        if self.pending_levelups > 0:
+            self.open_levelup()
+        else:
+            self.state = "playing"
+
+    # =================================================================
+    # 이벤트 처리
+    # =================================================================
+    def handle_event(self, event):
+        if event.type == pygame.QUIT:
+            if not IS_WEB:
+                self.running = False
+            return
+        focus_lost = getattr(pygame, "WINDOWFOCUSLOST", None)
+        if focus_lost is not None and event.type == focus_lost and self.state == "playing":
+            self.state = "paused"              # 창이 포커스를 잃으면 자동 일시정지
+            return
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_F3:
+            self.show_fps = not self.show_fps
+
+        if self.state == "menu":
+            if self.btn_start.clicked(event) or (event.type == pygame.KEYDOWN and event.key in (pygame.K_RETURN, pygame.K_SPACE)):
+                self.start_game()
+        elif self.state == "playing":
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_r:
+                    self.player.start_reload()
+                elif event.key in (pygame.K_ESCAPE, pygame.K_p):
+                    self.state = "paused"
+        elif self.state == "paused":
+            if self.btn_resume.clicked(event) or (event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_p)):
+                self.state = "playing"
+            elif self.btn_p_restart.clicked(event):
+                self.start_game()
+            elif self.btn_p_menu.clicked(event):
+                self.state = "menu"
+                self.reset()
+        elif self.state == "levelup":
+            choice = None
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                for i, r in enumerate(self.card_rects):
+                    if r.collidepoint(event.pos):
+                        choice = i
+            elif event.type == pygame.KEYDOWN and event.key in (pygame.K_1, pygame.K_2, pygame.K_3):
+                choice = event.key - pygame.K_1
+            if choice is not None and choice < len(self.upgrade_choices):
+                self.apply_upgrade(self.upgrade_choices[choice][0])
+        elif self.state == "gameover":
+            if self.go_t < 0.6:
+                return                           # 실수로 바로 넘어가지 않도록 잠깐 대기
+            if self.btn_restart.clicked(event) or (event.type == pygame.KEYDOWN and event.key == pygame.K_RETURN):
+                self.start_game()
+            elif self.btn_menu.clicked(event) or (event.type == pygame.KEYDOWN and event.key == pygame.K_m):
+                self.state = "menu"
+                self.reset()
+
+    # =================================================================
+    # 갱신
+    # =================================================================
+    def update(self, dt):
+        self.t += dt
+        mouse = pygame.mouse.get_pos()
+        self.update_rain(dt)
+        if self.state == "menu":
+            self.btn_start.update(dt, mouse)
+            self.update_menu(dt)
+        elif self.state == "playing":
+            self.update_play(dt, mouse)
+        elif self.state == "dying":
+            # 사망 연출: 슬로 모션으로 잠시 진행 후 게임 오버
+            self.death_t += dt
+            self.update_world(dt * 0.25)
+            if self.death_t > 1.6:
+                self.enter_gameover()
+        elif self.state == "paused":
+            for b in (self.btn_resume, self.btn_p_restart, self.btn_p_menu):
+                b.update(dt, mouse)
+        elif self.state == "gameover":
+            self.go_t += dt
+            self.btn_restart.update(dt, mouse)
+            self.btn_menu.update(dt, mouse)
+            self.update_world(dt * 0.15)
+        if self.banner:
+            self.banner[3] -= dt
+            if self.banner[3] <= 0:
+                self.banner = None
+
+    def update_play(self, dt, mouse):
+        p = self.player
+        self.survival_time += dt
+        keys = pygame.key.get_pressed()
+        if p.update(dt, keys, mouse, self.map.obstacles) == "reloaded":
+            self.float_text(p.x, p.y - 34, "RELOADED", (180, 220, 255), 22, 0.6)
+        # 사격 (왼쪽 버튼을 누르고 있으면 연사)
+        if pygame.mouse.get_pressed()[0]:
+            if p.can_fire():
+                for b in p.fire():
+                    self.bullets.append(b)
+                self.add_shake(2.2)
+                mx, my = p.muzzle_pos()
+                for _ in range(4):
+                    a = p.angle + random.uniform(-0.45, 0.45)
+                    s = random.uniform(150, 420)
+                    self.spawn_particle(mx, my, math.cos(a) * s, math.sin(a) * s, 0.12, (255, 210, 120), 2, 0.8, "spark")
+                # 탄피 배출
+                ea = p.angle + math.pi / 2 + random.uniform(-0.3, 0.3)
+                self.spawn_particle(p.x, p.y, math.cos(ea) * 160, math.sin(ea) * 160, 0.6, (200, 160, 70), 2, 0.85, "shell")
+            elif p.ammo == 0 and not p.reloading and p.fire_cd <= 0:
+                if not p.start_reload():
+                    p.fire_cd = 0.4
+                    self.float_text(p.x, p.y - 34, "NO AMMO", C_RED, 24, 0.5)
+        # 탄약이 완전히 떨어지면 일정 시간 후 탄약 상자 보급 (진행 불가 방지)
+        if p.ammo == 0 and p.reserve == 0 and not any(i.kind == "ammo" for i in self.items):
+            self.no_ammo_t += dt
+            if self.no_ammo_t > 2.5:
+                self.drop_item("ammo", *self.random_open_point())
+                self.float_text(SCREEN_W / 2, 160, "SUPPLY DROP!", C_AMBER, 36, 1.6)
+                self.no_ammo_t = 0
+        else:
+            self.no_ammo_t = 0
+        self.update_world(dt)
+        self.update_waves(dt)
+        # 콤보 감소
+        if self.combo_t > 0:
+            self.combo_t -= dt
+            if self.combo_t <= 0:
+                self.combo = 0
+        self.damage_flash = max(0.0, self.damage_flash - dt)
+        self.levelup_flash = max(0.0, self.levelup_flash - dt)
+        if not p.alive:
+            self.state = "dying"
+            self.death_t = 0.0
+            self.burst(p.x, p.y, 60, C_BLOOD, (80, 420), (0.5, 1.2), (3, 7))
+            CityMap.splat(self.ground, p.x, p.y, 26, (120, 10, 14))
+            self.add_shake(16)
+            return
+        if self.pending_levelups > 0:
+            self.open_levelup()
+
+    def update_world(self, dt):
+        """좀비, 총알, 아이템, 파티클 갱신 및 충돌 판정."""
+        p = self.player
+        # 1) 공간 격자 재구성
+        grid = self.grid
+        grid.clear()
+        for z in self.zombies:
+            if z.active:
+                grid.insert(z)
+        # 2) 좀비 이동 및 공격
+        for z in self.zombies:
+            z.update(dt, p.x, p.y, grid, self.map.obstacles, self)
+            if z.active and p.alive:
+                dx, dy = p.x - z.x, p.y - z.y
+                reach = z.radius + p.radius + 3
+                if dx * dx + dy * dy < reach * reach and z.attack_cd <= 0:
+                    z.attack_cd = 0.85
+                    dmg = int(z.damage * (1.6 if z.state == "charge" else 1.0))
+                    if p.take_damage(dmg, z.x, z.y):
+                        self.damage_flash = 0.35
+                        self.add_shake(9 if z.kind != "boss" else 15)
+                        self.burst(p.x, p.y, 14, C_BLOOD, (60, 260), (0.25, 0.6), (2, 5))
+                        self.float_text(p.x, p.y - 30, "-%d" % dmg, C_RED, 30, 0.8)
+        # 3) 총알 이동 + 충돌 (2단계 세분화로 터널링 방지)
+        obstacles = self.map.obstacles
+        for b in self.bullets:
+            steps = 2
+            sdt = dt / steps
+            for _ in range(steps):
+                if not b.alive:
+                    break
+                b.update(sdt)
+                if not b.alive:
+                    break
+                # 장애물
+                for r in obstacles:
+                    if r.collidepoint(b.x, b.y):
+                        b.alive = False
+                        self.burst(b.x, b.y, 5, (200, 190, 160), (60, 200), (0.1, 0.25), (1, 2), "spark")
+                        break
+                if not b.alive:
+                    break
+                # 좀비 (격자로 주변만 검사)
+                for z in grid.query(b.x, b.y, 48):
+                    if not z.active:
+                        continue
+                    if b.hit_ids and z.id in b.hit_ids:
+                        continue
+                    dx, dy = b.x - z.x, b.y - z.y
+                    if dx * dx + dy * dy <= (z.radius + 3) ** 2:
+                        ang = math.atan2(b.vy, b.vx)
+                        killed = z.take_hit(b.damage, ang)
+                        self.burst(b.x, b.y, 6, C_BLOOD, (60, 220), (0.15, 0.4), (2, 4))
+                        self.float_text(z.x + random.uniform(-8, 8), z.y - z.radius - 6,
+                                        str(int(b.damage)), (255, 120, 80) if b.crit else C_WHITE,
+                                        30 if b.crit else 22, 0.55)
+                        if killed:
+                            self.on_zombie_killed(z)
+                        if b.pierce > 0:
+                            b.pierce -= 1
+                            if b.hit_ids is None:
+                                b.hit_ids = set()
+                            b.hit_ids.add(z.id)
+                        else:
+                            b.alive = False
+                            break
+        # 4) 죽은 객체 정리 (리스트 재구성으로 메모리 누수 방지)
+        self.bullets = [b for b in self.bullets if b.alive]
+        self.zombies = [z for z in self.zombies if not z.dead]
+        if self.boss is not None and self.boss.dead:
+            self.boss = None
+        # 5) 아이템
+        for it in self.items:
+            it.update(dt, p)
+            if p.alive:
+                dx, dy = p.x - it.x, p.y - it.y
+                if dx * dx + dy * dy < (p.radius + it.radius) ** 2:
+                    it.alive = False
+                    self.pickup(it)
+        self.items = [i for i in self.items if i.alive]
+        # 6) 파티클 / 텍스트
+        self.particles = [pt for pt in self.particles if pt.update(dt)]
+        self.texts = [tx for tx in self.texts if tx.update(dt)]
+        # 7) 화면 흔들림 감쇠
+        self.shake = max(0.0, self.shake - dt * 30 - self.shake * dt * 4)
+
+    def update_rain(self, dt):
+        for d in self.rain:
+            d[1] += d[2] * dt
+            d[0] += d[2] * 0.18 * dt
+            if d[1] > SCREEN_H:
+                d[0], d[1] = random.uniform(-100, SCREEN_W), random.uniform(-40, -5)
+
+    def _spawn_menu_zombie(self, initial=False):
+        kind = random.choice(("normal", "normal", "fast", "tank"))
+        left = random.random() < 0.5
+        x = random.uniform(0, SCREEN_W) if initial else (-40 if left else SCREEN_W + 40)
+        y = random.uniform(330, 690)
+        z = Zombie(kind, x, y, 1)
+        z.speed *= 0.45
+        z.menu_target = (SCREEN_W + 80, y + random.uniform(-40, 40)) if left else (-80, y + random.uniform(-40, 40))
+        self.menu_zombies.append(z)
+
+    def update_menu(self, dt):
+        self.menu_grid.clear()
+        for z in self.menu_zombies:
+            self.menu_grid.insert(z)
+        for z in self.menu_zombies:
+            tx, ty = z.menu_target
+            z.update(dt, tx, ty, self.menu_grid, ())
+            if abs(z.x - tx) < 30:
+                z.dead = True
+        before = len(self.menu_zombies)
+        self.menu_zombies = [z for z in self.menu_zombies if not z.dead]
+        for _ in range(before - len(self.menu_zombies)):
+            self._spawn_menu_zombie()
+
+    def enter_gameover(self):
+        self.state = "gameover"
+        self.go_t = 0.0
+        if not self.stats_saved:
+            self.stats_saved = True
+            if self.score > self.best.get("score", 0):
+                self.new_record = True
+                self.best = {"score": self.score, "wave": self.wave, "kills": self.kills,
+                             "time": int(self.survival_time)}
+                Storage.save(self.best)
+
+    # =================================================================
+    # 그리기
+    # =================================================================
+    def draw(self):
+        s = self.screen
+        if self.state == "menu":
+            self.draw_menu(s)
+        else:
+            self.draw_world(s)
+            if self.state in ("playing", "levelup", "paused", "dying"):
+                self.draw_hud(s)
+            if self.state == "levelup":
+                self.draw_levelup(s)
+            elif self.state == "paused":
+                self.draw_pause(s)
+            elif self.state == "gameover":
+                self.draw_gameover(s)
+        self.draw_cursor(s)
+        if self.show_fps:
+            draw_text(s, "FPS %d" % self.clock.get_fps(), 22, C_TOXIC, (SCREEN_W - 10, SCREEN_H - 24), "topright")
+
+    def draw_world(self, s):
+        # 화면 흔들림 오프셋
+        if self.shake > 0.3:
+            ox = random.uniform(-self.shake, self.shake)
+            oy = random.uniform(-self.shake, self.shake)
+            s.fill(C_BLACK)
+        else:
+            ox = oy = 0
+        s.blit(self.ground, (ox, oy))
+        for it in self.items:
+            it.draw(s, ox, oy)
+        # 쓰러지는 좀비를 먼저(아래에) 그림
+        t = self.t
+        for z in self.zombies:
+            if z.dying:
+                z.draw(s, ox, oy, t)
+        for z in self.zombies:
+            if not z.dying:
+                z.draw(s, ox, oy, t)
+        self.player.draw(s, ox, oy)
+        for b in self.bullets:
+            b.draw(s, ox, oy)
+        for pt in self.particles:
+            pt.draw(s, ox, oy)
+        self.draw_rain(s)
+        for tx in self.texts:
+            tx.draw(s, ox, oy)
+        # 피격 / 저체력 붉은 비네트
+        p = self.player
+        alpha = 0
+        if self.damage_flash > 0:
+            alpha = int(255 * self.damage_flash / 0.35)
+        if p.alive and p.hp < p.max_hp * 0.3:
+            alpha = max(alpha, int(90 + 70 * math.sin(self.t * 6)))
+        if self.state in ("dying", "gameover"):
+            alpha = 200
+        if alpha > 0:
+            self.red_vignette.set_alpha(min(255, alpha))
+            s.blit(self.red_vignette, (0, 0))
+        if self.levelup_flash > 0:
+            glow = Assets.glow(160, (60, 200, 60))
+            s.blit(glow, (p.x - 160, p.y - 160), special_flags=pygame.BLEND_RGB_ADD)
+
+    def draw_rain(self, s):
+        col = (110, 120, 140)
+        for x, y, v in self.rain:
+            pygame.draw.line(s, col, (x, y), (x - v * 0.012, y - v * 0.03), 1)
+
+    def draw_cursor(self, s):
+        mx, my = pygame.mouse.get_pos()
+        if self.state == "playing":
+            p = self.player
+            gap = 7 + int(p.spread_heat * 12) + int(p.recoil)
+            col = C_RED if p.ammo == 0 else (240, 240, 240)
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                pygame.draw.line(s, (0, 0, 0), (mx + dx * gap, my + dy * gap), (mx + dx * (gap + 9), my + dy * (gap + 9)), 4)
+                pygame.draw.line(s, col, (mx + dx * gap, my + dy * gap), (mx + dx * (gap + 9), my + dy * (gap + 9)), 2)
+            pygame.draw.circle(s, col, (mx, my), 2)
+            if p.reloading:
+                frac = p.reload_t / p.reload_time
+                rect = pygame.Rect(mx - 22, my - 22, 44, 44)
+                pygame.draw.arc(s, C_CYAN, rect, math.pi / 2, math.pi / 2 + math.tau * frac, 3)
+        else:
+            pygame.draw.circle(s, (0, 0, 0), (mx, my), 9, 4)
+            pygame.draw.circle(s, C_WHITE, (mx, my), 8, 2)
+            pygame.draw.circle(s, C_RED, (mx, my), 2)
+
+    # ----- HUD -----
+    def panel(self, s, rect, alpha=170):
+        surf = pygame.Surface(rect.size, pygame.SRCALPHA)
+        pygame.draw.rect(surf, (*C_PANEL, alpha), surf.get_rect(), border_radius=10)
+        pygame.draw.rect(surf, (255, 255, 255, 34), surf.get_rect(), 1, border_radius=10)
+        s.blit(surf, rect.topleft)
+
+    def bar(self, s, rect, frac, color, back=(30, 32, 36)):
+        frac = clamp(frac, 0, 1)
+        pygame.draw.rect(s, back, rect, border_radius=5)
+        if frac > 0:
+            fill = pygame.Rect(rect.x, rect.y, max(6, int(rect.w * frac)), rect.h)
+            pygame.draw.rect(s, color, fill, border_radius=5)
+            hi = pygame.Rect(fill.x + 2, fill.y + 2, max(0, fill.w - 4), max(1, rect.h // 3))
+            pygame.draw.rect(s, lerp_color(color, (255, 255, 255), 0.35), hi, border_radius=3)
+        pygame.draw.rect(s, (0, 0, 0), rect, 2, border_radius=5)
+
+    def draw_hud(self, s):
+        p = self.player
+        # --- 좌상단: 체력 / 레벨 / 경험치 ---
+        self.panel(s, pygame.Rect(14, 12, 380, 104))
+        draw_text(s, "HP", 26, (255, 120, 120), (30, 26))
+        hp_col = lerp_color((220, 40, 40), (90, 220, 90), p.hp / p.max_hp)
+        self.bar(s, pygame.Rect(70, 24, 300, 24), p.hp / p.max_hp, hp_col)
+        draw_text(s, "%d / %d" % (p.hp, p.max_hp), 22, C_WHITE, (220, 36), "center")
+        draw_text(s, "LV %d" % p.level, 26, C_TOXIC, (30, 64))
+        self.bar(s, pygame.Rect(96, 64, 274, 14), p.xp / p.xp_next, (90, 210, 255))
+        draw_text(s, "XP %d / %d" % (p.xp, p.xp_next), 18, C_MUTED, (96, 84))
+        stats = "DMG %d   SPD %d   CRIT %d%%" % (p.damage, p.speed, p.crit * 100)
+        draw_text(s, stats, 18, C_MUTED, (370, 84), "topright")
+
+        # --- 상단 중앙: 웨이브 ---
+        self.panel(s, pygame.Rect(SCREEN_W // 2 - 130, 10, 260, 70))
+        draw_text(s, "WAVE %d" % max(1, self.wave), 44, C_AMBER, (SCREEN_W // 2, 34), "center")
+        if self.wave_state == "active":
+            remain = len(self.spawn_queue) + sum(1 for z in self.zombies if z.active)
+            draw_text(s, "ZOMBIES LEFT  %d" % remain, 20, C_MUTED, (SCREEN_W // 2, 64), "center")
+        else:
+            draw_text(s, "NEXT WAVE INCOMING", 20, C_TOXIC, (SCREEN_W // 2, 64), "center")
+
+        # --- 보스 체력바 ---
+        if self.boss is not None and self.boss.active:
+            bw = 520
+            rect = pygame.Rect(SCREEN_W // 2 - bw // 2, 96, bw, 18)
+            draw_text(s, "THE BUTCHER", 24, (255, 90, 80), (SCREEN_W // 2, 86), "center")
+            self.bar(s, rect, self.boss.hp / self.boss.max_hp, (200, 30, 30))
+
+        # --- 우상단: 점수 / 처치 / 시간 ---
+        self.panel(s, pygame.Rect(SCREEN_W - 284, 12, 270, 104))
+        draw_text(s, "SCORE", 20, C_MUTED, (SCREEN_W - 268, 22))
+        draw_text(s, "{:,}".format(self.score), 40, C_WHITE, (SCREEN_W - 28, 18), "topright")
+        draw_text(s, "KILLS", 20, C_MUTED, (SCREEN_W - 268, 62))
+        draw_text(s, str(self.kills), 28, (255, 140, 120), (SCREEN_W - 160, 58), "topright")
+        draw_text(s, "TIME", 20, C_MUTED, (SCREEN_W - 140, 62))
+        draw_text(s, fmt_time(self.survival_time), 28, C_WHITE, (SCREEN_W - 28, 58), "topright")
+        draw_text(s, "BEST {:,}".format(max(self.best.get("score", 0), self.score)), 18, C_AMBER,
+                  (SCREEN_W - 28, 92), "topright")
+        if self.combo >= 3:
+            k = clamp(self.combo_t / 2.2, 0, 1)
+            draw_text(s, "COMBO x%d" % self.combo, 34 + min(self.combo, 20), lerp_color((120, 60, 30), C_AMBER, k),
+                      (SCREEN_W - 28, 128), "topright", alpha=120 + 135 * k)
+
+        # --- 우하단: 탄약 ---
+        self.panel(s, pygame.Rect(SCREEN_W - 300, SCREEN_H - 112, 286, 100))
+        draw_text(s, "ASSAULT RIFLE", 18, C_MUTED, (SCREEN_W - 286, SCREEN_H - 102))
+        ammo_col = C_RED if p.ammo <= max(2, p.mag_size // 5) else C_WHITE
+        r = draw_text(s, str(p.ammo), 64, ammo_col, (SCREEN_W - 286, SCREEN_H - 84))
+        draw_text(s, "/ %d" % p.reserve, 32, C_MUTED, (r.right + 8, SCREEN_H - 62))
+        # 탄창 칸 표시
+        n = p.mag_size
+        gap = 2 if n <= 35 else 1
+        pw = max(1, min(10, 130 // max(1, n) - gap))      # 라벨과 겹치지 않도록 폭 130px 이내
+        x0 = SCREEN_W - 28 - n * (pw + gap)
+        for i in range(n):
+            col = C_AMBER if i < p.ammo else (50, 52, 56)
+            pygame.draw.rect(s, col, (x0 + i * (pw + gap), SCREEN_H - 100, pw, 14))
+        if p.reloading:
+            draw_text(s, "RELOADING...", 22, C_CYAN, (SCREEN_W - 28, SCREEN_H - 74), "topright")
+            self.bar(s, pygame.Rect(SCREEN_W - 160, SCREEN_H - 48, 132, 12), p.reload_t / p.reload_time, C_CYAN)
+        elif p.ammo == 0 and p.reserve == 0:
+            draw_text(s, "NO AMMO", 24, C_RED, (SCREEN_W - 28, SCREEN_H - 66), "topright")
+        elif p.ammo <= max(2, p.mag_size // 5):
+            a = 150 + 105 * math.sin(self.t * 10)
+            draw_text(s, "PRESS R", 24, C_RED, (SCREEN_W - 28, SCREEN_H - 66), "topright", alpha=a)
+
+        # --- 좌하단: 강화 효과 ---
+        y = SCREEN_H - 40
+        if p.rapid_t > 0:
+            draw_text(s, "RAPID FIRE  %.1fs" % p.rapid_t, 26, C_CYAN, (24, y))
+            y -= 30
+        perks = []
+        if p.pierce:
+            perks.append("PIERCE %d" % p.pierce)
+        if p.multishot:
+            perks.append("SHOT x%d" % (p.multishot + 1))
+        if p.lifesteal:
+            perks.append("LIFESTEAL %d" % p.lifesteal)
+        if perks:
+            draw_text(s, "   ".join(perks), 20, C_MUTED, (24, y))
+
+        # --- 중앙 배너 (웨이브 알림) ---
+        if self.banner:
+            title, sub, color, left, dur = self.banner
+            k = left / dur
+            appear = clamp((1 - k) * 6, 0, 1)
+            fade = clamp(left * 2.5, 0, 1)
+            a = 255 * min(appear, fade)
+            yy = 250 - (1 - appear) * 40
+            band = pygame.Surface((SCREEN_W, 120), pygame.SRCALPHA)
+            band.fill((0, 0, 0, int(140 * min(appear, fade))))
+            s.blit(band, (0, yy - 50))
+            draw_text(s, title, 92, color, (SCREEN_W // 2, yy), "center", alpha=a)
+            draw_text(s, sub, 30, C_WHITE, (SCREEN_W // 2, yy + 50), "center", alpha=a)
+
+    # ----- 메뉴 화면 -----
+    def draw_menu(self, s):
+        s.blit(self.map.menu_bg, (0, 0))
+        t = self.t
+        for z in self.menu_zombies:
+            z.draw(s, 0, 0, t)
+        self.draw_rain(s)
+        # 위쪽 어둠 그라데이션 띠
+        shade = pygame.Surface((SCREEN_W, 300), pygame.SRCALPHA)
+        for i in range(30):
+            pygame.draw.rect(shade, (0, 0, 0, int(200 * (1 - i / 30))), (0, i * 10, SCREEN_W, 10))
+        s.blit(shade, (0, 0))
+        # 번개 연출
+        if math.sin(t * 0.9) > 0.985 or (math.sin(t * 3.3) > 0.995):
+            flash = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+            flash.fill((200, 210, 255, 40))
+            s.blit(flash, (0, 0))
+        # 로고
+        cx = SCREEN_W // 2
+        flicker = 1.0 if (int(t * 13) % 23) else 0.55
+        logo_col = lerp_color((40, 0, 0), (215, 30, 30), flicker)
+        title_rect = draw_text(s, "ZOMBIE SURVIVAL", 130, logo_col, (cx, 128), "center")
+        # 글자에서 흘러내리는 피
+        for d in self.drips:
+            d[1] += 18 * (1 / 60) * (d[2] / 14)
+            if d[1] > 46:
+                d[0], d[1], d[2] = random.uniform(-260, 260), 0, random.uniform(8, 22)
+            x = cx + int(d[0])
+            y0 = title_rect.bottom - 18
+            pygame.draw.line(s, (150, 16, 16), (x, y0), (x, y0 + int(d[1])), 3)
+            pygame.draw.circle(s, (150, 16, 16), (x, y0 + int(d[1])), 3)
+        draw_text(s, "-  L A S T   D A Y  -", 46, C_WHITE, (cx, 212), "center")
+        draw_text(s, "The virus took the city. You are the last one standing.", 26, C_MUTED, (cx, 258), "center")
+        # 바이오해저드 마크 (도형)
+        for side in (-1, 1):
+            bx, by = cx + side * 470, 130
+            pygame.draw.circle(s, (130, 200, 60), (bx, by), 38, 4)
+            for k in range(3):
+                a = t * 0.8 + k * math.tau / 3
+                pygame.draw.circle(s, (130, 200, 60), (int(bx + math.cos(a) * 18), int(by + math.sin(a) * 18)), 14, 3)
+            pygame.draw.circle(s, (130, 200, 60), (bx, by), 7)
+        # 최고 기록
+        best = self.best
+        draw_text(s, "BEST SCORE  {:,}   |   WAVE {}   |   KILLS {}".format(best.get("score", 0), best.get("wave", 0), best.get("kills", 0)),
+                  24, C_AMBER, (cx, 300), "center")
+        # START 버튼
+        self.btn_start.draw(s)
+        a = 140 + 115 * math.sin(t * 3)
+        draw_text(s, "click START or press ENTER", 22, C_MUTED, (cx, 500), "center", alpha=a)
+        # 게임 설명 패널
+        left = pygame.Rect(60, 340, 400, 330)
+        self.panel(s, left, 200)
+        draw_text(s, "HOW TO SURVIVE", 30, C_RED, (left.x + 22, left.y + 18))
+        lines = [
+            ("Zombies attack in endless waves.", C_WHITE),
+            ("Every 5th wave a BOSS appears.", (255, 120, 110)),
+            ("Kill zombies to earn XP and level up.", C_WHITE),
+            ("Pick an upgrade on every level up.", C_WHITE),
+            ("Grab drops:", C_WHITE),
+        ]
+        for i, (ln, col) in enumerate(lines):
+            draw_text(s, ln, 23, col, (left.x + 22, left.y + 62 + i * 30))
+        items = [("medkit", "MEDKIT +30 HP"), ("ammo", "AMMO BOX"), ("rapid", "RAPID FIRE")]
+        for i, (k, lab) in enumerate(items):
+            pygame.draw.circle(s, ITEM_TYPES[k]["color"], (left.x + 38, left.y + 228 + i * 30), 8)
+            draw_text(s, lab, 22, ITEM_TYPES[k]["color"], (left.x + 56, left.y + 219 + i * 30))
+        # 좀비 종류
+        zx = left.x + 250
+        for i, (k, lab) in enumerate((("normal", "WALKER"), ("fast", "RUNNER"), ("tank", "BRUTE"))):
+            yy = left.y + 228 + i * 30
+            pygame.draw.circle(s, ZOMBIE_TYPES[k]["color"], (zx, yy), 9)
+            draw_text(s, lab, 22, ZOMBIE_TYPES[k]["color"], (zx + 18, yy - 9))
+        # 조작 방법 패널
+        right = pygame.Rect(SCREEN_W - 460, 340, 400, 330)
+        self.panel(s, right, 200)
+        draw_text(s, "CONTROLS", 30, C_RED, (right.x + 22, right.y + 18))
+        kx, ky = right.x + 70, right.y + 70
+        self.keycap(s, "W", kx + 38, ky)
+        for i, k in enumerate("ASD"):
+            self.keycap(s, k, kx + i * 38, ky + 38)
+        draw_text(s, "MOVE", 24, C_WHITE, (right.x + 230, ky + 26))
+        # 마우스 아이콘
+        mx, my = right.x + 108, ky + 112
+        pygame.draw.rect(s, (200, 200, 200), (mx - 20, my - 4, 40, 58), 2, border_radius=18)
+        pygame.draw.rect(s, C_RED, (mx - 18, my - 2, 18, 22), border_top_left_radius=16)
+        pygame.draw.line(s, (200, 200, 200), (mx, my - 4), (mx, my + 20), 2)
+        draw_text(s, "AIM  +  L-CLICK", 24, C_WHITE, (right.x + 160, my + 8))
+        draw_text(s, "hold to auto-fire", 20, C_MUTED, (right.x + 160, my + 32))
+        self.keycap(s, "R", kx + 38, ky + 190)
+        draw_text(s, "RELOAD", 24, C_WHITE, (right.x + 160, ky + 186))
+        self.keycap(s, "ESC", kx + 38, ky + 230, w=58)
+        draw_text(s, "PAUSE", 24, C_WHITE, (right.x + 160, ky + 226))
+        draw_text(s, "Python + Pygame  |  pygbag web build", 20, (110, 114, 120), (cx, SCREEN_H - 22), "center")
+
+    def keycap(self, s, label, x, y, w=34):
+        r = pygame.Rect(0, 0, w, 32)
+        r.center = (x, y)
+        pygame.draw.rect(s, (0, 0, 0), r.move(0, 3), border_radius=6)
+        pygame.draw.rect(s, (52, 56, 62), r, border_radius=6)
+        pygame.draw.rect(s, (130, 134, 140), r, 2, border_radius=6)
+        draw_text(s, label, 24, C_WHITE, r.center, "center", shadow=False)
+
+    # ----- 레벨업 화면 -----
+    def draw_levelup(self, s):
+        dim = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        dim.fill((0, 0, 0, 170))
+        s.blit(dim, (0, 0))
+        pulse = 0.5 + 0.5 * math.sin(self.t * 5)
+        draw_text(s, "LEVEL UP!", 100, lerp_color((90, 220, 80), (190, 255, 150), pulse), (SCREEN_W // 2, 150), "center")
+        draw_text(s, "Level %d  -  choose an upgrade  (click or 1 / 2 / 3)" % self.player.level, 28, C_WHITE,
+                  (SCREEN_W // 2, 210), "center")
+        mouse = pygame.mouse.get_pos()
+        for i, (rect, up) in enumerate(zip(self.card_rects, self.upgrade_choices)):
+            key, title, desc, icon, color = up
+            hover = rect.collidepoint(mouse)
+            r = rect.move(0, -10) if hover else rect
+            pygame.draw.rect(s, (0, 0, 0), r.move(6, 8), border_radius=14)
+            pygame.draw.rect(s, (26, 28, 34) if not hover else (40, 44, 52), r, border_radius=14)
+            pygame.draw.rect(s, color if hover else (90, 94, 100), r, 3, border_radius=14)
+            pygame.draw.circle(s, lerp_color(color, (0, 0, 0), 0.6), (r.centerx, r.y + 90), 50)
+            pygame.draw.circle(s, color, (r.centerx, r.y + 90), 50, 4)
+            draw_text(s, icon, 46, color, (r.centerx, r.y + 90), "center")
+            draw_text(s, title, 34, C_WHITE, (r.centerx, r.y + 175), "center")
+            draw_text(s, desc, 23, C_MUTED, (r.centerx, r.y + 215), "center")
+            draw_text(s, "[%d]" % (i + 1), 26, color, (r.centerx, r.bottom - 32), "center")
+
+    # ----- 일시정지 화면 -----
+    def draw_pause(self, s):
+        dim = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        dim.fill((0, 0, 0, 160))
+        s.blit(dim, (0, 0))
+        draw_text(s, "PAUSED", 100, C_WHITE, (SCREEN_W // 2, 200), "center")
+        for b in (self.btn_resume, self.btn_p_restart, self.btn_p_menu):
+            b.draw(s)
+
+    # ----- 게임 오버 화면 -----
+    def draw_gameover(self, s):
+        k = clamp(self.go_t / 0.8, 0, 1)
+        dim = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        dim.fill((10, 0, 0, int(190 * k)))
+        s.blit(dim, (0, 0))
+        y = 130 - (1 - k) * 60
+        draw_text(s, "GAME OVER", 140, (210, 30, 30), (SCREEN_W // 2, y), "center", alpha=255 * k)
+        draw_text(s, "You survived until wave %d" % max(1, self.wave), 32, C_MUTED, (SCREEN_W // 2, y + 80),
+                  "center", alpha=255 * k)
+        box = pygame.Rect(SCREEN_W // 2 - 330, 260, 660, 260)
+        self.panel(s, box, int(210 * k))
+        rows = [
+            ("FINAL SCORE", "{:,}".format(self.score), C_WHITE),
+            ("SURVIVAL TIME", fmt_time(self.survival_time), C_WHITE),
+            ("ZOMBIES KILLED", str(self.kills), (255, 140, 120)),
+            ("LEVEL REACHED", str(self.player.level), C_TOXIC),
+            ("BEST SCORE", "{:,}".format(self.best.get("score", 0)), C_AMBER),
+        ]
+        for i, (lab, val, col) in enumerate(rows):
+            yy = box.y + 26 + i * 46
+            draw_text(s, lab, 30, C_MUTED, (box.x + 40, yy), alpha=255 * k)
+            draw_text(s, val, 40, col, (box.right - 40, yy - 4), "topright", alpha=255 * k)
+        if self.new_record and int(self.t * 3) % 2 == 0:
+            draw_text(s, "NEW RECORD!", 40, C_AMBER, (box.right - 40, box.y - 34), "topright")
+        if self.go_t > 0.6:
+            self.btn_restart.draw(s)
+            self.btn_menu.draw(s)
+            draw_text(s, "ENTER = restart    M = main menu", 22, C_MUTED, (SCREEN_W // 2, 666), "center")
+
+    # =================================================================
+    # 메인 루프 (pygbag 호환 async)
+    # =================================================================
+    async def run(self):
+        while self.running:
+            dt = self.clock.tick(FPS) / 1000.0
+            dt = min(dt, 0.05)                   # 탭 전환 등으로 생긴 큰 dt 제한
+            for event in pygame.event.get():
+                self.handle_event(event)
+            self.update(dt)
+            self.draw()
+            pygame.display.flip()
+            await asyncio.sleep(0)               # 브라우저에 제어권 반환 (필수)
+        if not IS_WEB:
+            pygame.quit()
+
+
+async def main():
+    game = Game()
+    await game.run()
+
+
+
+asyncio.run(main())
+
+# --></script></html>
+
